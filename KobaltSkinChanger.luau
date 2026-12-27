@@ -40,11 +40,20 @@ end
 
 -- ───────────────────────────────────────────────── teleport resurrection ──
 local SELF_FILE = "KobaltSkinChanger.luau"
+local SELF_URL = "https://raw.githubusercontent.com/leduymanh678/1/refs/heads/main/KobaltSkinChanger.luau"
 do
     local ok = pcall(function()
-        if type(readfile) ~= "function" or type(queue_on_teleport) ~= "function" then return end
-        local src = readfile(SELF_FILE)
-        if type(src) ~= "string" or #src == 0 then return end
+        if type(queue_on_teleport) ~= "function" then return end
+        -- Prefer the local copy when it exists; otherwise re-queue the GitHub loader
+        -- so a script started with loadstring(game:HttpGet(SELF_URL))() survives teleport.
+        local src = nil
+        if type(readfile) == "function" then
+            local okR, data = pcall(readfile, SELF_FILE)
+            if okR and type(data) == "string" and #data > 0 then src = data end
+        end
+        if not src then
+            src = string.format('loadstring(game:HttpGet("%s", true))()', SELF_URL)
+        end
         if type(clear_teleport_queue) == "function" then pcall(clear_teleport_queue) end
         queue_on_teleport(src)
     end)
