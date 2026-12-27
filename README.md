@@ -11,16 +11,16 @@ Bộ công cụ Luau cho **KOBALT (Match) / DROPZONE** (universe `10769850944`, 
 
 ## Cài đặt
 
-1. Chép `KobaltHub.luau` và/hoặc `KobaltSkinChanger.luau` vào executor workspace (`workspace/`).
-2. Chạy script trong game:
+1. Chạy trực tiếp bằng raw URL (không cần chép file), hoặc chép `KobaltHub.luau` / `KobaltSkinChanger.luau` vào executor workspace (`workspace/`) nếu muốn chạy local.
+2. Dán lệnh loadstring vào executor trong game:
 
 ```lua
-loadstring(readfile("KobaltHub.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/leduymanh678/1/refs/heads/main/KobaltHub.luau", true))()
 -- hoặc
-loadstring(readfile("KobaltSkinChanger.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/leduymanh678/1/refs/heads/main/KobaltSkinChanger.luau", true))()
 ```
 
-3. Cả hai tự đăng ký `queue_on_teleport` để tự chạy lại sau mỗi lần teleport (lobby <-> match). Chạy lại script bằng cùng lệnh sẽ tự dọn bản cũ trước khi nạp bản mới.
+3. Cả hai tự đăng ký `queue_on_teleport` để tự chạy lại sau mỗi lần teleport (lobby <-> match) — chạy từ file local hay từ raw URL GitHub đều được: khi không thấy file local, script tự xếp lại lệnh `loadstring(game:HttpGet(url))()` vào hàng đợi teleport. Chạy lại script bằng cùng lệnh sẽ tự dọn bản cũ trước khi nạp bản mới.
 4. Mở menu trực tiếp trong game bằng phím tắt; kéo thanh tiêu đề để dời menu, kéo slider để chỉnh.
 5. Config tự lưu trong executor workspace dưới dạng JSON.
 
