@@ -1,40 +1,46 @@
 --[[
-    KOBALT HUB  —  place 116409709288055 (universe 10769850944)
+    KOBALT SKIN CHANGER — standalone menu + local skin applier, universe 10769850944
 
-    Visuals : enemy ESP (box, health bar, skeleton, name, distance, tracer, head dot,
-              visibility colour green = exposed / red = occluded) and Chams (filled
-              body-part silhouettes per enemy, through-walls toggle, transparency);
-              plus item ESP and vehicle ESP.
-    Aim     : mouse-only assist (Hold RMB / Toggle RMB / Always), smoothing, FOV radius,
-              max distance, target part (Head / Torso / Root / Left Arm / Right Arm /
-              Left Leg / Right Leg / Auto), priority (Crosshair / Distance / Lowest
-              Health), sticky lock, prediction + drop helper, wall / team / forcefield
-              checks, FOV circle, target line to the locked entity; Trigger Bot
-              (radius, delay, only-with-aim-key, cooldown) fires native mouse1.
-    Menu    : RightCtrl.  Tabs Visuals / Items / Vehicles / Aim / Colors / Config.
-              Dark + green theme, every colour editable on the Colors tab.
-    Config  : KobaltHub_config.json in the executor workspace.
+    Skin Changer : tap the Weapon field or the Skin field to open the picker: the left
+                   column lists every catalog weapon, the right column lists that weapon's
+                   skins (plus Default). Tap a weapon to load its skins, tap a skin to apply
+                   it and return. Applies to the local player's CombatGear item (SkinId
+                   attribute, rebuilt by the game's TppGuns watcher through a marker BasePart)
+                   and to the first-person viewmodel (Skin_<weapon> attribute + onEquip
+                   refresh). Per-weapon pick is saved in config and follows the weapon on
+                   respawn.
+    Ground Loot  : overlays skinned WeaponRig builds on weapon models in workspace.Loot.
+                   Overlay is built with WeaponRig.build, scaled 0.8, stripped of FX,
+                   anchored, aligned to the loot pivot; original visible parts hidden.
+                   Sync mode (default) mirrors the Skin Changer pick so ground loot and
+                   the weapon in hand wear the same skin; weapons without a pick (or
+                   Auto mode) take a Legendary/Mythic skin, with highest-rarity fallback
+                   for melee/pistols. Chosen fallback and Auto are hashed per LootUid +
+                   salt. Throwables are skipped. Skin assets are fetched through the
+                   game's own AssetRequest stream and retried until isSkinReady.
+    Menu         : RightShift toggles. Cursor unlock registers "KobaltSkinChangerMenu"
+                   with CameraClientService.setCursorUnlocked. Tabs: Skin Changer /
+                   Ground Loot / Config. Dark green theme, drag by title bar.
+    Config       : KobaltSkinChanger_config.json in the executor workspace.
+    Teardown     : restores item SkinId attributes and rebuilds original gear visuals,
+                   restores Skin_<weapon> attributes, restores loot transparency, removes
+                   overlays/templates/GUI, disconnects signals, unbinds render step.
 
-    Read-only overlay: Drawing objects + a ScreenGui under gethui(). No remotes, no writes
-    into the game DataModel. Teardown is complete on reload / cleanup().
-    Teleport: re-queues its own source (KobaltHub.luau) via queue_on_teleport, or the
-    raw GitHub loader when started with loadstring(game:HttpGet(url))(), so the script
-    comes back up after every lobby <-> match teleport.
+    Client-side visuals only. No remotes, no server writes. Independent of KobaltHub.luau.
 ]]
 
 -- ─────────────────────────────────────────────────────────────── previous run ──
 do
     local env = getgenv()
-    local prev = rawget(env, "__KobaltHubCleanup")
+    local prev = rawget(env, "__KobaltSkinChangerCleanup")
     if type(prev) == "function" then pcall(prev) end
-    env.__KobaltHubCleanup = nil
-    env.KobaltHub = nil
+    env.__KobaltSkinChangerCleanup = nil
+    env.KobaltSkinChanger = nil
 end
 
 -- ───────────────────────────────────────────────── teleport resurrection ──
-local SELF_FILE = "KobaltHub.luau"
-local SELF_URL = "https://raw.githubusercontent.com/leduymanh678/1/refs/heads/main/KobaltHub.luau"
-local teleportQueued = false
+local SELF_FILE = "KobaltSkinChanger.luau"
+local SELF_URL = "https://raw.githubusercontent.com/leduymanh678/1/refs/heads/main/KobaltSkinChanger.luau"
 do
     local ok = pcall(function()
         if type(queue_on_teleport) ~= "function" then return end
@@ -50,9 +56,8 @@ do
         end
         if type(clear_teleport_queue) == "function" then pcall(clear_teleport_queue) end
         queue_on_teleport(src)
-        teleportQueued = true
     end)
-    if not ok then teleportQueued = false end
+    if not ok then end
 end
 
 local Players = game:GetService("Players")
@@ -64,107 +69,134 @@ local LP = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
 
 local METERS_PER_STUD = 0.36
-local STUDS_PER_METER = 1 / METERS_PER_STUD
-local WEAPON_GRAVITY = 27.25 -- studs/s^2, game Units.Gravity (WeaponConfig.GravityMps2 = 9.81)
-local CONFIG_FILE = "KobaltHub_config.json"
+local CONFIG_FILE = "KobaltSkinChanger_config.json"
+local TRIGGER_NAME = "__SkinChangerTrigger"
+local OVERLAY_NAME = "KobaltSkinOverlay"
+local TEMPLATE_NAME = "KobaltSkinTemplate"
+local RENDER_NAME = "KobaltSkinChanger_Render"
+local MENU_CURSOR_KEY = "KobaltSkinChangerMenu"
+local FILL_COMMENT = "FILL"
 
--- ────────────────────────────────────────────── game services (read-only) ──
--- CameraClientService owns the mouse-lock decision (applyMouse): registering a key in
--- its cursor-unlock set is the native way to free the cursor without fighting the game.
--- SettingsClientService holds the sensitivity + InvertY that CameraClientService.sens() uses.
-local cameraSvc, settingsSvc
-do
-    local ok, rel = pcall(function()
-        return game:GetService("ReplicatedStorage"):FindFirstChild("RELOCATED_MODULES")
-    end)
-    if ok and rel then
-        local function req(name)
-            local m = rel:FindFirstChild(name, true)
-            if not m then return nil end
-            local ok2, r = pcall(require, m)
-            if ok2 and type(r) == "table" then return r end
-            return nil
-        end
-        cameraSvc = req("CameraClientService")
-        settingsSvc = req("SettingsClientService")
-    end
+local conns = {}
+local function bind(signal, fn)
+    local c = signal:Connect(fn)
+    conns[#conns + 1] = c
+    return c
 end
-local hasNativeCursor = cameraSvc ~= nil and type(cameraSvc.setCursorUnlocked) == "function"
-local hasGameSettings = settingsSvc ~= nil and type(settingsSvc.get) == "function"
-local MENU_CURSOR_KEY = "KobaltMenu"
 
--- Mirror of CameraConfig.Sensitivity.BaseDegPerPixel / TPP.HorizontalFov (CameraConfig doc)
-local CAM_BASE_DEG_PER_PX = 0.22
-local CAM_REF_HFOV_DEG = 80
-local CAM_REF_MAX_ASPECT = 16 / 9
-
--- ───────────────────────────────────────────────────────────── colour palette ──
--- Every rendered element pulls its colour from cfg via C(key), so the Colors tab
--- (R/G/B sliders) and KobaltHub_config.json both drive the live overlay and menu.
-local COLOR_DEFAULTS = {
-    espExposed = "#00FF7F",
-    espOccluded = "#FF4040",
-    espNeutral = "#00E676",
-    espText = "#F0F4F2",
-    healthHigh = "#00E676",
-    healthLow = "#FF3737",
-    chamExposed = "#00FF7F",
-    chamOccluded = "#FF4040",
-    itemWeapon = "#FF6060",
-    itemAmmo = "#FFCD50",
-    itemAttach = "#BE96FF",
-    itemArmor = "#6EBEFF",
-    itemMedical = "#5AF096",
-    itemThrow = "#FF963C",
-    itemOther = "#DCE1DC",
-    vehEmpty = "#96EBB9",
-    vehOccupied = "#FFB432",
-    vehDestroyed = "#D25050",
-    aimFovRing = "#00E676",
-    aimLineIdle = "#007846",
-    aimDot = "#F0F4F2",
-    uiAccent = "#00E676",
-    uiBg = "#0C0E0D",
-    uiSidebar = "#090B0A",
-    uiRow = "#141716",
-    uiTrack = "#262D2A",
-    uiText = "#ECF1EE",
-    uiMuted = "#707C76",
-    uiBorder = "#1C2421",
+-- ──────────────────────────────────────────────────────────────── config ──
+local DEFAULTS = {
+    enabled = true,
+    lootEnabled = true,
+    lootMode = "Sync",
+    lootMaxDist = 80,
+    lootMaxActive = 16,
+    lootSalt = 1,
 }
 
-local COLOR_DEFS = {
-    { key = "espExposed", label = "Enemy Exposed" },
-    { key = "espOccluded", label = "Enemy Occluded" },
-    { key = "espNeutral", label = "Enemy No Vis" },
-    { key = "espText", label = "Name / Distance" },
-    { key = "healthHigh", label = "Health High" },
-    { key = "healthLow", label = "Health Low" },
-    { key = "chamExposed", label = "Cham Exposed" },
-    { key = "chamOccluded", label = "Cham Occluded" },
-    { key = "itemWeapon", label = "Item Weapon" },
-    { key = "itemAmmo", label = "Item Ammo" },
-    { key = "itemAttach", label = "Item Attach" },
-    { key = "itemArmor", label = "Item Armor" },
-    { key = "itemMedical", label = "Item Medical" },
-    { key = "itemThrow", label = "Item Throwable" },
-    { key = "itemOther", label = "Item Other" },
-    { key = "vehEmpty", label = "Vehicle Empty" },
-    { key = "vehOccupied", label = "Vehicle Occupied" },
-    { key = "vehDestroyed", label = "Vehicle Destroyed" },
-    { key = "aimFovRing", label = "Aim FOV / Active" },
-    { key = "aimLineIdle", label = "Aim Line Idle" },
-    { key = "aimDot", label = "Aim Point Dot" },
-    { key = "uiAccent", label = "Menu Accent" },
-    { key = "uiBg", label = "Menu Background" },
-    { key = "uiSidebar", label = "Menu Sidebar" },
-    { key = "uiRow", label = "Menu Row" },
-    { key = "uiTrack", label = "Menu Track" },
-    { key = "uiText", label = "Menu Text" },
-    { key = "uiMuted", label = "Menu Muted" },
-    { key = "uiBorder", label = "Menu Border" },
-}
+local cfg = { weaponSkins = {} }
+local configStatus = "not saved yet"
+local cfgDirty = false
+local cfgDirtyAt = 0
 
+local function applyConfig(data)
+    local skins = {}
+    if type(data) == "table" and type(data.weaponSkins) == "table" then
+        for w, s in pairs(data.weaponSkins) do
+            if type(w) == "string" and w ~= "" and type(s) == "string" and s ~= "" then
+                skins[w] = s
+            end
+        end
+    end
+    local d = type(data) == "table" and tonumber(data.lootMaxDist) or nil
+    local a = type(data) == "table" and tonumber(data.lootMaxActive) or nil
+    local salt = type(data) == "table" and tonumber(data.lootSalt) or nil
+    local mode = type(data) == "table" and data.lootMode or nil
+    cfg.weaponSkins = skins
+    cfg.enabled = not (type(data) == "table" and data.enabled == false)
+    cfg.lootEnabled = not (type(data) == "table" and data.lootEnabled == false)
+    -- "Sync" (default): ground loot for a weapon mirrors the Skin Changer pick in hand.
+    -- "Auto": ignore the hand pick and hash a top-tier skin per loot model.
+    -- Legacy configs ("Random" / "Chosen") load as Sync so ground and hand match.
+    cfg.lootMode = (mode == "Auto") and "Auto" or "Sync"
+    cfg.lootMaxDist = math.clamp(math.floor(((d or DEFAULTS.lootMaxDist) / 5) + 0.5) * 5, 10, 300)
+    cfg.lootMaxActive = math.clamp(math.floor((a or DEFAULTS.lootMaxActive) + 0.5), 1, 48)
+    cfg.lootSalt = math.max(0, math.floor((salt or DEFAULTS.lootSalt) + 0.5))
+end
+
+local function saveConfig()
+    local ok, err = pcall(writefile, CONFIG_FILE, HttpService:JSONEncode(cfg))
+    if ok then
+        configStatus = "saved " .. os.date("%H:%M:%S")
+        cfgDirty = false
+    else
+        configStatus = "save failed: " .. tostring(err)
+    end
+    return ok, err
+end
+
+local function loadConfig()
+    local ok, raw = pcall(readfile, CONFIG_FILE)
+    if not ok or type(raw) ~= "string" then return false end
+    local ok2, data = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not ok2 or type(data) ~= "table" then return false end
+    applyConfig(data)
+    return true
+end
+
+applyConfig(nil)
+local loadedAtStart = loadConfig()
+configStatus = loadedAtStart and "loaded" or "defaults (no config yet)"
+
+local function markCfgDirty()
+    cfgDirty = true
+    cfgDirtyAt = os.clock()
+end
+
+-- ────────────────────────────────────────────── game modules (lazy) ──
+local rel = nil
+pcall(function()
+    rel = game:GetService("ReplicatedStorage"):FindFirstChild("RELOCATED_MODULES")
+end)
+
+local WeaponRig, ViewmodelSvc, CosmeticConfig, AssetLookup, CameraSvc
+local modulesReady = false
+
+local function reqModule(name)
+    if not rel then return nil end
+    local m = rel:FindFirstChild(name, true)
+    if not m then return nil end
+    local ok, r = pcall(require, m)
+    if ok and type(r) == "table" then return r end
+    return nil
+end
+
+local function ensureModules()
+    if not rel then
+        pcall(function()
+            rel = game:GetService("ReplicatedStorage"):FindFirstChild("RELOCATED_MODULES")
+        end)
+    end
+    if not rel then return false end
+    local wasReady = modulesReady
+    local changed = false
+    if not WeaponRig then WeaponRig = reqModule("WeaponRig"); changed = changed or WeaponRig ~= nil end
+    if not ViewmodelSvc then ViewmodelSvc = reqModule("ViewmodelClientService"); changed = changed or ViewmodelSvc ~= nil end
+    if not CosmeticConfig then CosmeticConfig = reqModule("CosmeticConfig"); changed = changed or CosmeticConfig ~= nil end
+    if not AssetLookup then AssetLookup = reqModule("AssetLookup"); changed = changed or AssetLookup ~= nil end
+    if not CameraSvc then CameraSvc = reqModule("CameraClientService"); changed = changed or CameraSvc ~= nil end
+    modulesReady = WeaponRig ~= nil and ViewmodelSvc ~= nil and CosmeticConfig ~= nil and AssetLookup ~= nil
+    return modulesReady, changed or (modulesReady ~= wasReady)
+end
+
+local hasNativeCursor = false
+local function refreshCursorCapability()
+    hasNativeCursor = CameraSvc ~= nil and type(CameraSvc.setCursorUnlocked) == "function"
+end
+ensureModules()
+refreshCursorCapability()
+
+-- ────────────────────────────────────────────────────── color + catalog ──
 local function parseHex(s)
     if type(s) ~= "string" then return nil end
     local r, g, b = s:match("^#(%x%x)(%x%x)(%x%x)$")
@@ -179,1685 +211,839 @@ local function rgbToHex(r, g, b)
         math.clamp(math.floor(b + 0.5), 0, 255))
 end
 
--- ───────────────────────────────────────────────────────────────────── config ──
-local DEFAULTS = {
-    -- Visuals
-    espEnabled = true,
-    espBoxes = true,
-    espHealth = true,
-    espSkeleton = true,
-    espNames = true,
-    espDistance = true,
-    espTracers = false,
-    espHeadDot = true,
-    espVisCheck = true,
-    espTeamCheck = true,
-    espMaxDist = 500,
-    -- Chams
-    chamEnabled = true,
-    chamThroughWalls = true,
-    chamTransparency = 0.45,
-    -- Items
-    itemEsp = true,
-    itemMaxDist = 120,
-    itemCatWeapons = true,
-    itemCatAmmo = true,
-    itemCatAttach = true,
-    itemCatArmor = true,
-    itemCatMedical = true,
-    itemCatThrow = true,
-    itemCatOther = true,
-    -- Vehicles
-    vehEsp = true,
-    vehMaxDist = 300,
-    vehDriver = true,
-    vehHealth = true,
-    -- Aim
-    aimEnabled = true,
-    aimKeyMode = "Hold RMB",
-    aimSmooth = 0.15,
-    aimFov = 120,
-    aimMaxDist = 500,
-    aimPrediction = true,
-    aimBulletSpeed = 750,
-    aimDrop = false,
-    aimDropMult = 1.0,
-    aimPart = "Head",
-    aimPriority = "Crosshair",
-    aimSticky = false,
-    aimFovCircle = true,
-    aimWallCheck = true,
-    aimTeamCheck = true,
-    aimThirdPerson = true,
-    aimIgnoreForceField = true,
-    aimRequireFocus = true,
-    -- Trigger Bot
-    triggerEnabled = false,
-    triggerOnlyAim = true,
-    triggerRadius = 6,
-    triggerDelay = 60,
-}
-for k, v in pairs(COLOR_DEFAULTS) do DEFAULTS[k] = v end
-
--- min, max, step for numeric settings
-local SLIDER = {
-    espMaxDist = { 50, 1000, 10 },
-    chamTransparency = { 0.1, 0.9, 0.05 },
-    itemMaxDist = { 10, 300, 5 },
-    vehMaxDist = { 50, 1000, 10 },
-    aimSmooth = { 0.05, 1.0, 0.01 },
-    aimFov = { 20, 400, 5 },
-    aimMaxDist = { 50, 1000, 10 },
-    aimBulletSpeed = { 300, 1000, 10 },
-    aimDropMult = { 0.5, 3.0, 0.1 },
-    triggerRadius = { 1, 30, 1 },
-    triggerDelay = { 0, 300, 10 },
-}
-
-local SELECTOR = {
-    aimKeyMode = { "Hold RMB", "Toggle RMB", "Always" },
-    aimPart = { "Head", "Torso", "Root", "Left Arm", "Right Arm", "Left Leg", "Right Leg", "Auto" },
-    aimPriority = { "Crosshair", "Distance", "Lowest Health" },
-}
-
-local function copyDefaults()
-    local t = {}
-    for k, v in pairs(DEFAULTS) do t[k] = v end
-    return t
+local function colorToHex(c)
+    if typeof(c) == "Color3" then
+        return rgbToHex(c.R * 255, c.G * 255, c.B * 255)
+    elseif type(c) == "table" then
+        local r = tonumber(c.R or c.r or c[1])
+        local g = tonumber(c.G or c.g or c[2])
+        local b = tonumber(c.B or c.b or c[3])
+        if r and g and b then
+            local scale = (r > 1 or g > 1 or b > 1) and 1 or 255
+            return rgbToHex(r * scale, g * scale, b * scale)
+        end
+    end
+    return "#ECF1EE"
 end
 
-local function sanitize(key, value)
-    local def = DEFAULTS[key]
-    if def == nil or type(value) ~= type(def) then return nil end
-    if type(def) == "boolean" then return value end
-    if type(def) == "number" then
-        local s = SLIDER[key]
-        if s then
-            if value ~= value then return nil end
-            value = math.clamp(value, s[1], s[2])
-            value = math.floor(value / s[3] + 0.5) * s[3]
-            value = math.clamp(value, s[1], s[2])
-            value = tonumber(string.format("%.4f", value))
-            return value
-        end
-        return value
-    end
-    if type(def) == "string" then
-        if COLOR_DEFAULTS[key] then
-            if type(value) ~= "string" then return nil end
-            local v = value:upper()
-            if parseHex(v) then return v end
-            return nil
-        end
-        local opts = SELECTOR[key]
-        if opts then
-            for _, o in ipairs(opts) do
-                if o == value then return value end
+local catalogWeapons = {}
+local skinsByWeapon = {}
+local skinLookup = {}
+local topSkinsByWeapon = {} -- [weaponId] = Legendary/Mythic skins, or the highest tier the weapon has
+local topTierLabel = {}      -- [weaponId] = "14 Legendary" / "2 Epic (no Legendary/Mythic — top fallback)"
+local RARITY_RANK = { Mythic = 5, Legendary = 4, Epic = 3, Rare = 2, Uncommon = 1, Common = 0 }
+local catalogTotalSkins = 0
+local catalogReady = false
+
+local function buildCatalog()
+    if not CosmeticConfig then return false end
+    local ok, raw = pcall(function() return CosmeticConfig.SkinsByWeapon end)
+    if not ok or type(raw) ~= "table" then return false end
+    local wlist, byW, lookup, topByW, topLabels = {}, {}, {}, {}, {}
+    local total = 0
+    for weaponId, arr in pairs(raw) do
+        if type(weaponId) == "string" and type(arr) == "table" then
+            local list, map = {}, {}
+            for _, rec in ipairs(arr) do
+                if type(rec) == "table" then
+                    local id = rec.Id or rec.id
+                    if type(id) == "string" and rec.Enabled ~= false then
+                        local rarity = type(rec.Rarity) == "string" and rec.Rarity or "Common"
+                        local col = nil
+                        pcall(function() col = CosmeticConfig.RarityColor[rarity] end)
+                        local entry = {
+                            id = id,
+                            name = type(rec.Name) == "string" and rec.Name or id,
+                            rarity = rarity,
+                            rarityHex = colorToHex(col),
+                            order = tonumber(rec.Order) or 9999,
+                        }
+                        list[#list + 1] = entry
+                        map[id] = entry
+                    end
+                end
             end
-            return nil
+            table.sort(list, function(a, b)
+                if a.order ~= b.order then return a.order < b.order end
+                return a.id < b.id
+            end)
+            if #list > 0 then
+                byW[weaponId] = list
+                lookup[weaponId] = map
+                wlist[#wlist + 1] = weaponId
+                total += #list
+
+                -- Auto-pick tier: Legendary/Mythic only; if a weapon has neither
+                -- (melee, pistols) take its highest available rarity instead.
+                local top = {}
+                for _, e in ipairs(list) do
+                    if e.rarity == "Legendary" or e.rarity == "Mythic" then
+                        top[#top + 1] = e
+                    end
+                end
+                if #top == 0 then
+                    local bestRank = -1
+                    for _, e in ipairs(list) do
+                        local rank = RARITY_RANK[e.rarity] or 0
+                        if rank > bestRank then bestRank = rank end
+                    end
+                    for _, e in ipairs(list) do
+                        if (RARITY_RANK[e.rarity] or 0) == bestRank then top[#top + 1] = e end
+                    end
+                end
+                topByW[weaponId] = top
+                local counts, order = {}, {}
+                for _, e in ipairs(top) do
+                    if not counts[e.rarity] then order[#order + 1] = e.rarity end
+                    counts[e.rarity] = (counts[e.rarity] or 0) + 1
+                end
+                table.sort(order, function(a, b) return (RARITY_RANK[a] or 0) > (RARITY_RANK[b] or 0) end)
+                local bits = {}
+                for _, r in ipairs(order) do bits[#bits + 1] = counts[r] .. " " .. r end
+                local label = table.concat(bits, " + ")
+                if (RARITY_RANK[order[1]] or 0) < RARITY_RANK.Legendary then
+                    label = label .. " (no Legendary/Mythic — top fallback)"
+                end
+                topLabels[weaponId] = label
+            end
         end
-        return value
     end
-    return nil
-end
-
-local cfg = copyDefaults()
-
--- Cached hex -> Color3 lookup keyed by cfg field; re-parses only when cfg changes.
-local colCache = {}
-local function C(key)
-    local s = cfg[key]
-    local hit = colCache[key]
-    if hit and hit.s == s then return hit.c end
-    local c = parseHex(s) or parseHex(COLOR_DEFAULTS[key]) or Color3.fromRGB(255, 255, 255)
-    colCache[key] = { s = s, c = c }
-    return c
-end
-
-local function applyConfig(data)
-    for key, def in pairs(DEFAULTS) do
-        local v = nil
-        if type(data) == "table" then v = sanitize(key, data[key]) end
-        if v == nil then v = def end
-        cfg[key] = v
-    end
-end
-
-local function loadConfig()
-    local ok, raw = pcall(readfile, CONFIG_FILE)
-    if not ok or type(raw) ~= "string" then return false end
-    local ok2, data = pcall(HttpService.JSONDecode, HttpService, raw)
-    if not ok2 or type(data) ~= "table" then return false end
-    applyConfig(data)
+    table.sort(wlist)
+    catalogWeapons = wlist
+    skinsByWeapon = byW
+    skinLookup = lookup
+    topSkinsByWeapon = topByW
+    topTierLabel = topLabels
+    catalogTotalSkins = total
+    catalogReady = true
     return true
 end
 
-local function saveConfig()
-    local ok, err = pcall(writefile, CONFIG_FILE, HttpService:JSONEncode(cfg))
-    return ok, err
+local function getSkinEntry(weaponId, skinId)
+    local map = skinLookup[weaponId]
+    if not map or type(skinId) ~= "string" then return nil end
+    return map[skinId]
 end
 
-loadConfig()
-
--- ─────────────────────────────────────────────────────── connections + drawing ──
-local conns = {}
-local function bind(signal, fn)
-    local c = signal:Connect(fn)
-    table.insert(conns, c)
-    return c
+local function isValidSkin(weaponId, skinId)
+    return getSkinEntry(weaponId, skinId) ~= nil
 end
 
-local allDraw = {}
-local quadState = {} -- [quad] = last written {vis, ax..dy, col, alpha} so static quads skip writes
-local function newDraw(class)
-    local ok, obj = pcall(Drawing.new, class)
-    if ok and obj then
-        allDraw[obj] = true
-        return obj
-    end
+local function chosenSkinFor(weaponId)
+    local s = cfg.weaponSkins[weaponId]
+    if type(s) == "string" and s ~= "" and isValidSkin(weaponId, s) then return s end
     return nil
 end
-local function killDraw(obj)
-    if not obj then return end
-    allDraw[obj] = nil
-    quadState[obj] = nil
-    pcall(function() obj:Remove() end)
+
+local function catalogFingerprint()
+    -- lightweight snapshot so the pump can detect a stale catalog after a game update
+    return catalogReady and (#catalogWeapons .. ":" .. catalogTotalSkins) or "0:0"
 end
 
--- Filled quad covering an axis-aligned screen rect (nil rect hides the quad).
--- Writes to the Drawing object only when a corner, colour, alpha or visibility changed.
-local function setQuad(q, rect, col, alpha)
-    if not q then return end
-    local st = quadState[q]
-    if not st then
-        st = { vis = false }
-        quadState[q] = st
+buildCatalog()
+
+-- ─────────────────────────────────────────────────── asset requests ──
+-- Skins stream in through the game's cosmetic asset pipeline (CosmeticsNetwork.
+-- RequestRemote = "AssetRequest": FireServer(kind, names), 48 names per call).
+-- AssetLookup.whenLoaded() runs its callback the moment the lookup flags a skin
+-- as loaded, which can happen before the model is actually cloned, so readiness
+-- is polled through WeaponRig.isSkinReady and requests are retried every few
+-- seconds until the skin is really usable. Nothing is ever blacklisted.
+local assetReq = {}       -- [skinId] = { weaponId, firstAt, nextAskAt, asks, readyAt, lastNeededAt }
+local assetAskQueue = {}  -- [skinId] = true; names waiting for the next AssetRequest batch
+local assetBatchAt = 0
+local assetRemote = nil
+local assetRemoteSearchedAt = -1
+local statusMsg = "idle"
+local vmNudgeAt = 0
+local nudgeCount = 0
+local ASSET_RETRY_AFTER = 5
+local ASSET_BATCH_CAP = 96
+local ASSET_CHUNK = 48 -- CosmeticsNetwork.MaxNamesPerMessage
+
+local function findAssetRemote(now)
+    if assetRemote and assetRemote.Parent then return assetRemote end
+    assetRemote = nil
+    if now - assetRemoteSearchedAt < 5 then return nil end
+    assetRemoteSearchedAt = now
+    local rs = game:GetService("ReplicatedStorage")
+    for _, d in ipairs(rs:GetDescendants()) do
+        if d.Name == "AssetRequest" and d:IsA("RemoteEvent") then
+            assetRemote = d
+            break
+        end
     end
-    if rect and rect.maxX - rect.minX >= 1 and rect.maxY - rect.minY >= 1 then
-        local ax, ay = rect.minX, rect.minY
-        local bx, by = rect.maxX, rect.minY
-        local cx, cy = rect.maxX, rect.maxY
-        local dx, dy = rect.minX, rect.maxY
-        if st.vis and st.col == col and st.alpha == alpha
-            and st.ax == ax and st.ay == ay and st.bx == bx and st.by == by
-            and st.cx == cx and st.cy == cy and st.dx == dx and st.dy == dy then
+    return assetRemote
+end
+
+local function flushAssetAsks(now)
+    local pending = 0
+    for _ in pairs(assetAskQueue) do pending += 1 end
+    if pending == 0 or now < assetBatchAt then return end
+    local remote = findAssetRemote(now)
+    if not remote then return end
+    local names = {}
+    for skin in pairs(assetAskQueue) do
+        names[#names + 1] = skin
+        if #names >= ASSET_BATCH_CAP then break end
+    end
+    table.sort(names)
+    assetBatchAt = now + 0.5
+    for i = 1, #names, ASSET_CHUNK do
+        local chunk = table.move(names, i, math.min(i + ASSET_CHUNK - 1, #names), 1, {})
+        local ok = pcall(function() remote:FireServer("WeaponSkins", chunk) end)
+        if not ok then
+            assetRemote = nil
             return
         end
-        q.PointA = Vector2.new(ax, ay)
-        q.PointB = Vector2.new(bx, by)
-        q.PointC = Vector2.new(cx, cy)
-        q.PointD = Vector2.new(dx, dy)
-        if st.col ~= col then q.Color = col end
-        if st.alpha ~= alpha then q.Transparency = alpha end
-        if not st.vis then q.Visible = true end
-        st.vis = true
-        st.col, st.alpha = col, alpha
-        st.ax, st.ay, st.bx, st.by, st.cx, st.cy, st.dx, st.dy = ax, ay, bx, by, cx, cy, dx, dy
-    elseif st.vis then
-        st.vis = false
-        q.Visible = false
+    end
+    for _, skin in ipairs(names) do assetAskQueue[skin] = nil end
+end
+
+local function resetAssetState()
+    local now = os.clock()
+    table.clear(assetAskQueue)
+    assetBatchAt = 0
+    for _, st in pairs(assetReq) do
+        st.firstAt = now
+        st.nextAskAt = 0
+        st.asks = 0
+        st.readyAt = nil
     end
 end
 
--- ─────────────────────────────────────────────────────────────────── colours ──
--- Fixed neutrals only; every user-tunable colour comes from cfg via C(key).
-local COL = {
-    white = Color3.fromRGB(240, 244, 242),
-    black = Color3.fromRGB(0, 0, 0),
-}
-
-local function healthColor(pct)
-    pct = math.clamp(pct or 1, 0, 1)
-    return C("healthLow"):Lerp(C("healthHigh"), pct)
-end
-
--- ──────────────────────────────────────────────────────── world / raycast cache ──
-local localChar, localRoot, localHead, localTeam
-local rayExclude = {}
-
-local function refreshLocal()
-    local ch = LP.Character
-    local changed = ch ~= localChar
-    localChar = ch
-    if localChar then
-        localRoot = localChar:FindFirstChild("HumanoidRootPart")
-        localHead = localChar:FindFirstChild("Head")
-        localTeam = localChar:GetAttribute("TeamId")
-    else
-        localRoot, localHead, localTeam = nil, nil, nil
-    end
-    return changed
-end
-
-local RAY_FOLDER_NAMES = { "FX", "Loot", "ZoneFX", "ArenaFX", "DeployFX", "FootstepFX", "GlassShards", "Projectiles" }
-
--- One shared RaycastParams: FilterDescendantsInstances is refreshed in place instead of
--- allocating a new params object (and copying settings) on every raycast.
-local rayParams = RaycastParams.new()
-rayParams.FilterType = Enum.RaycastFilterType.Exclude
-rayParams.IgnoreWater = true
-rayParams.RespectCanCollide = false
-
-local function refreshRayExclude()
-    local list = {}
-    if localChar then table.insert(list, localChar) end
-    for _, name in ipairs(RAY_FOLDER_NAMES) do
-        local f = workspace:FindFirstChild(name)
-        if f then table.insert(list, f) end
-    end
-    rayExclude = list
-    rayParams.FilterDescendantsInstances = list
-end
-
-local function rayBlocked(origin, dest, targetModel)
-    local dir = dest - origin
-    if dir.X * dir.X + dir.Y * dir.Y + dir.Z * dir.Z < 0.0025 then return false end
-    local hit = workspace:Raycast(origin, dir, rayParams)
-    if not hit then return false end
-    if targetModel and hit.Instance:IsDescendantOf(targetModel) then return false end
-    return true
-end
-
-local FF_KEYS = { "ForceField", "Invulnerable", "SpawnProtection", "God" }
-local function hasForceField(model)
-    if model:FindFirstChildOfClass("ForceField") then return true end
-    for _, k in ipairs(FF_KEYS) do
-        local v = model:GetAttribute(k)
-        if v == true or (type(v) == "number" and v > 0) then return true end
-    end
-    return false
-end
-
-local CORNER_OFFSETS = {
-    Vector3.new(-1, -1, -1), Vector3.new(1, -1, -1), Vector3.new(-1, 1, -1), Vector3.new(1, 1, -1),
-    Vector3.new(-1, -1, 1), Vector3.new(1, -1, 1), Vector3.new(-1, 1, 1), Vector3.new(1, 1, 1),
-}
-
--- Projects the 8 corners of an oriented box (cf, half extents) into rect. False if any
--- corner is behind the camera (rect is left invalid by the caller).
-local function projectPart(cf, half, rect, cam)
-    local hx, hy, hz = half.X, half.Y, half.Z
-    local minX, maxX, minY, maxY = math.huge, -math.huge, math.huge, -math.huge
-    for i = 1, 8 do
-        local o = CORNER_OFFSETS[i]
-        local sp = cam:WorldToViewportPoint(cf * Vector3.new(o.X * hx, o.Y * hy, o.Z * hz))
-        if sp.Z <= 0 then return false end
-        local x, y = sp.X, sp.Y
-        if x < minX then minX = x end
-        if x > maxX then maxX = x end
-        if y < minY then minY = y end
-        if y > maxY then maxY = y end
-    end
-    rect.minX, rect.maxX, rect.minY, rect.maxY = minX, maxX, minY, maxY
-    return true
-end
-
--- ────────────────────────────────────────────────────────────── enemy ESP pool ──
-local enemies = {} -- [model] = state
-
-local CHAM_PARTS = 6 -- head, torso, left arm, right arm, left leg, right leg
-
-local function createEnemyKit()
-    local d = {}
-    -- chams first so the ESP strokes and text draw above the filled silhouettes
-    d.cham = {}
-    for i = 1, CHAM_PARTS do
-        local q = newDraw("Quad")
-        if q then
-            q.Filled = true
-            q.Color = C("chamExposed")
-            q.Transparency = cfg.chamTransparency
-            q.Visible = false
-            d.cham[i] = q
+-- Returns true once WeaponRig can build the skin. While not ready the skin is
+-- queued for the asset stream at most once per ASSET_RETRY_AFTER seconds.
+local function ensureSkinAsset(weaponId, skinId, now)
+    if not WeaponRig or type(skinId) ~= "string" or skinId == "" then return false end
+    local ok, ready = pcall(WeaponRig.isSkinReady, weaponId, skinId)
+    if ok and ready == true then
+        local st = assetReq[skinId]
+        if st then
+            st.readyAt = st.readyAt or now
+            st.asks = 0
+            st.nextAskAt = 0
+            st.lastNeededAt = now
         end
-    end
-    d.box = newDraw("Square")
-    if d.box then
-        d.box.Filled = false
-        d.box.Thickness = 1
-        d.box.Transparency = 0
-        d.box.Visible = false
-    end
-    d.hbBg = newDraw("Square")
-    if d.hbBg then
-        d.hbBg.Filled = true
-        d.hbBg.Color = COL.black
-        d.hbBg.Transparency = 0.35
-        d.hbBg.Visible = false
-    end
-    d.hbFg = newDraw("Square")
-    if d.hbFg then
-        d.hbFg.Filled = true
-        d.hbFg.Visible = false
-    end
-    d.name = newDraw("Text")
-    if d.name then
-        d.name.Size = 14
-        d.name.Font = Drawing.Fonts.UI
-        d.name.Center = true
-        d.name.Outline = true
-        d.name.OutlineColor = COL.black
-        d.name.Visible = false
-    end
-    d.dist = newDraw("Text")
-    if d.dist then
-        d.dist.Size = 12
-        d.dist.Font = Drawing.Fonts.UI
-        d.dist.Center = true
-        d.dist.Outline = true
-        d.dist.OutlineColor = COL.black
-        d.dist.Color = COL.white
-        d.dist.Visible = false
-    end
-    d.tracer = newDraw("Line")
-    if d.tracer then
-        d.tracer.Thickness = 1
-        d.tracer.Transparency = 0.15
-        d.tracer.Visible = false
-    end
-    d.head = newDraw("Circle")
-    if d.head then
-        d.head.Filled = true
-        d.head.Radius = 2.5
-        d.head.Visible = false
-    end
-    d.skel = {}
-    for i = 1, 5 do
-        local ln = newDraw("Line")
-        if ln then
-            ln.Thickness = 1
-            ln.Transparency = 0.2
-            ln.Visible = false
-        end
-        d.skel[i] = ln
-    end
-    return { draw = d, hidden = false, v = { vis = {} }, chamOn = false }
-end
-
-local function destroyEnemyKit(kit)
-    if not kit then return end
-    local d = kit.draw
-    if not d then return end
-    for k, v in pairs(d) do
-        if k == "skel" or k == "cham" then
-            for _, ln in ipairs(v) do killDraw(ln) end
-        else
-            killDraw(v)
-        end
-    end
-    kit.draw = nil
-end
-
--- Hides every object once; repeat calls are a no-op until the kit is shown again.
-local function hideEnemyKit(kit)
-    if not kit or kit.hidden then return end
-    kit.hidden = true
-    kit.v = { vis = {} }
-    kit.chamOn = false
-    local d = kit.draw
-    if not d then return end
-    for k, v in pairs(d) do
-        if k == "cham" then
-            for _, q in ipairs(v) do
-                if q then
-                    q.Visible = false
-                    quadState[q] = nil
-                end
-            end
-        elseif k == "skel" then
-            for _, ln in ipairs(v) do if ln then ln.Visible = false end end
-        elseif v then
-            v.Visible = false
-        end
-    end
-end
-
--- Kits are pooled when an enemy leaves so a respawn / new spawn does not pay
--- Drawing.new for ~20 objects mid-frame.
-local kitPool = {}
-local KIT_POOL_MAX = 12
-local function acquireEnemyKit()
-    local kit = table.remove(kitPool)
-    if kit then
-        kit.hidden = false
-        kit.v = { vis = {} }
-        kit.chamOn = false
-        return kit
-    end
-    return createEnemyKit()
-end
-local function releaseEnemyKit(kit)
-    if not kit then return end
-    hideEnemyKit(kit)
-    if #kitPool < KIT_POOL_MAX then
-        table.insert(kitPool, kit)
-    else
-        destroyEnemyKit(kit)
-    end
-end
-
--- ──────────────────────────────────────────────────────────────── item ESP data ──
-local ITEM_NAMES = {
-    Ammo_556 = "5.56 Ammo", Ammo_762 = "7.62 Ammo", Ammo_9mm = "9mm Ammo", Ammo_300 = ".300 Ammo", Ammo_12g = "12g Ammo",
-    AKM = "AKM", AUG = "AUG", AWM = "AWM", Groza = "Groza", HK416 = "HK416", M24 = "M24", Mini14 = "Mini-14", Mk14 = "Mk-14",
-    P18C = "P18C", P92 = "P92", S1897 = "S1897", S686 = "S686", Vector = "Vector", Bolt_Crossbow = "Crossbow",
-    Bandage = "Bandage", FirstAid = "First Aid Kit", MedKit = "Med Kit", Painkiller = "Painkiller", Adrenaline = "Adrenaline", EnergyDrink = "Energy Drink",
-    Frag = "Frag Grenade", Smoke = "Smoke Grenade", Stun = "Stun Grenade", Molotov = "Molotov", GasCan = "Gas Can",
-    Ghillie = "Ghillie Suit", Pan = "Pan",
-    Helmet1 = "Helmet Lv1", Helmet2 = "Helmet Lv2", Helmet3 = "Helmet Lv3",
-    Vest1 = "Vest Lv1", Vest2 = "Vest Lv2", Vest3 = "Vest Lv3",
-    Backpack1 = "Backpack Lv1", Backpack2 = "Backpack Lv2", Backpack3 = "Backpack Lv3",
-    ExtMag_AR = "Ext. Mag AR", ExtMag_SMG = "Ext. Mag SMG", ExtMag_SR = "Ext. Mag SR", ExtMag_DMR = "Ext. Mag DMR",
-    ExtMag_SG = "Ext. Mag SG", ExtMag_Pistol = "Ext. Mag Pistol", ExtMag_Sniper = "Ext. Mag Sniper",
-    Scope_2x = "2x Scope", Scope_4x = "4x Scope", Scope_8x = "8x Scope", Scope_15x = "15x Scope",
-    Silencer_AR = "Suppressor AR", Silencer_SMG = "Suppressor SMG", Silencer_Pistol = "Suppressor Pistol", Silencer_SR = "Suppressor SR",
-    Compensator_AR = "Compensator AR", Compensator_SMG = "Compensator SMG", Compensator_DMR = "Compensator DMR",
-    RedDot = "Red Dot", Holo = "Holographic", Grip_Angled = "Angled Grip", Grip_Vertical = "Vertical Grip",
-    QuickMag_AR = "Quick Mag AR", QuickMag_SMG = "Quick Mag SMG", QuickMag_SR = "Quick Mag SR",
-    ExtQuickMag_AR = "Ext. Quick Mag AR", ExtQuickMag_SMG = "Ext. Quick Mag SMG", ExtQuickMag_SR = "Ext. Quick Mag SR",
-    Comp_AR = "Compensator AR", Comp_SMG = "Compensator SMG", Comp_SR = "Compensator SR",
-    Suppressor_AR = "Suppressor AR", Suppressor_SMG = "Suppressor SMG", Suppressor_SR = "Suppressor SR",
-    FlashHider_AR = "Flash Hider AR", FlashHider_SMG = "Flash Hider SMG", FlashHider_SR = "Flash Hider SR",
-    MuzzleBrake = "Muzzle Brake", Choke = "Choke", Duckbill = "Duckbill",
-    Scope2x = "2x Scope", Scope3x = "3x Scope", Scope4x = "4x Scope", Scope6x = "6x Scope", Scope8x = "8x Scope",
-    Canted = "Canted Sight", HalfGrip = "Half Grip", LightGrip = "Light Grip", ThumbGrip = "Thumb Grip",
-    TiltedGrip = "Tilted Grip", VerticalGrip = "Vertical Grip", Laser = "Laser Sight",
-    BulletLoops = "Bullet Loops", CheekPad = "Cheek Pad", HeavyStock = "Heavy Stock", TacticalStock = "Tactical Stock",
-    BerylM762 = "Beryl M762", Crossbow = "Crossbow", Crowbar = "Crowbar", DBS = "DBS", FlareGun = "Flare Gun",
-    Kar98k = "Kar98k", M16A4 = "M16A4", M249 = "M249", Machete = "Machete", MicroUZI = "Micro UZI",
-    R1895 = "R1895", S12K = "S12K", SCARL = "SCAR-L", SKS = "SKS", SLR = "SLR", Sickle = "Sickle",
-    Tommy = "Tommy Gun", UMP45 = "UMP45", VSS = "VSS",
-}
-
-local function prettifyItem(id)
-    local mapped = ITEM_NAMES[id]
-    if mapped then return mapped end
-    local s = tostring(id):gsub("_", " ")
-    s = s:gsub("(%l)(%u)", "%1 %2")
-    return s
-end
-
-local function itemCategory(id, model)
-    if id:match("^Ammo_") or id == "Ammo" then return "Ammo" end
-    if id:match("^Helmet") or id:match("^Vest") or id:match("^Backpack") or id == "Ghillie" or id == "Pan" then return "Armor" end
-    -- attachments are tagged by Slot / AttachmentId on the model; QuickMag / ExtMag carry neither
-    if (model ~= nil and (model:GetAttribute("Slot") ~= nil or model:GetAttribute("AttachmentId") ~= nil))
-        or id:match("^ExtMag") or id:match("^ExtQuickMag") or id:match("^QuickMag")
-        or id:match("^Scope") or id:match("^Silencer") or id:match("^Suppressor")
-        or id:match("^Comp") or id:match("^Muzzle") or id:match("^Flash")
-        or id:match("^Grip") or id:match("Grip$") or id:match("^Stock") or id:match("Stock$")
-        or id:match("^Laser") or id == "RedDot" or id == "Holo" or id == "Choke"
-        or id == "Duckbill" or id == "Canted" or id == "CheekPad" or id == "BulletLoops" then
-        return "Attachment"
-    end
-    if id == "Bandage" or id == "FirstAid" or id == "MedKit" or id == "Painkiller" or id == "Adrenaline" or id == "EnergyDrink" then
-        return "Medical"
-    end
-    if id == "Frag" or id == "Smoke" or id == "Stun" or id == "Molotov" or id == "GasCan" then return "Throwable" end
-    if ITEM_NAMES[id] then return "Weapon" end
-    return "Other"
-end
-
-local CAT_FLAG = {
-    Weapon = "itemCatWeapons",
-    Ammo = "itemCatAmmo",
-    Attachment = "itemCatAttach",
-    Armor = "itemCatArmor",
-    Medical = "itemCatMedical",
-    Throwable = "itemCatThrow",
-    Other = "itemCatOther",
-}
-
-local CAT_COLOR_KEY = {
-    Weapon = "itemWeapon",
-    Ammo = "itemAmmo",
-    Attachment = "itemAttach",
-    Armor = "itemArmor",
-    Medical = "itemMedical",
-    Throwable = "itemThrow",
-    Other = "itemOther",
-}
-
-local items = {}    -- [model] = { model, id, name, cat, part, label, lastSeen }
-local itemArr = {}  -- dense snapshot of items for sliced rendering
-local itemArrDirty = false
-local itemCursor = 0
-local ITEM_SLICE = 32
-local vehicles = {} -- [model] = { model, lastSeen, name, health, maxHealth, driverId, destroyed, primary, draw }
-
--- ────────────────────────────────────────────────────────────────────── scanning ──
-local function scanEnemies(now)
-    local live = workspace:FindFirstChild("Live")
-    if live then
-        for _, m in ipairs(live:GetChildren()) do
-            if m:IsA("Model") and m ~= localChar then
-                local e = enemies[m]
-                if not e then
-                    local hum = m:FindFirstChildOfClass("Humanoid")
-                    local head = m:FindFirstChild("Head")
-                    local torso = m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso") or m:FindFirstChild("HumanoidRootPart")
-                    if hum and hum.Health > 0 and not (m:GetAttribute("Eliminated") == true) and (head or torso) then
-                        e = {
-                            model = m, vis = true, visAt = 0, lastSeen = now,
-                            rects = { {}, {}, {}, {}, {}, {} },
-                            cfs = {}, parts = {}, projOk = false,
-                        }
-                        enemies[m] = e
-                    end
-                end
-                if e then
-                    e.lastSeen = now
-                    if not e.hum or not e.hum.Parent then e.hum = m:FindFirstChildOfClass("Humanoid") end
-                    if not e.head or not e.head.Parent then e.head = m:FindFirstChild("Head") end
-                    if not e.torso or not e.torso.Parent then
-                        e.torso = m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso") or e.torso
-                    end
-                    if not e.root or not e.root.Parent then e.root = m:FindFirstChild("HumanoidRootPart") end
-                    if not e.la or not e.la.Parent then
-                        e.la = m:FindFirstChild("Left Arm") or m:FindFirstChild("LeftUpperArm")
-                    end
-                    if not e.ra or not e.ra.Parent then
-                        e.ra = m:FindFirstChild("Right Arm") or m:FindFirstChild("RightUpperArm")
-                    end
-                    if not e.ll or not e.ll.Parent then
-                        e.ll = m:FindFirstChild("Left Leg") or m:FindFirstChild("LeftLowerLeg")
-                    end
-                    if not e.rl or not e.rl.Parent then
-                        e.rl = m:FindFirstChild("Right Leg") or m:FindFirstChild("RightLowerLeg")
-                    end
-                    e.team = m:GetAttribute("TeamId")
-                    e.disp = m:GetAttribute("DisplayName") or m.Name
-                    e.elim = m:GetAttribute("Eliminated") == true
-                    e.ff = hasForceField(m)
-                    local parts = e.parts
-                    parts[1], parts[2], parts[3], parts[4], parts[5], parts[6] =
-                        e.head, e.torso, e.la, e.ra, e.ll, e.rl
-                end
-            end
-        end
-    end
-    for m, e in pairs(enemies) do
-        if now - e.lastSeen > 0.9 or not m.Parent or m == localChar then
-            if e.draw then
-                releaseEnemyKit(e.draw)
-                e.draw = nil
-            end
-            enemies[m] = nil
-        end
-    end
-end
-
-local function scanItems(now)
-    local loot = workspace:FindFirstChild("Loot")
-    if loot then
-        for _, m in ipairs(loot:GetChildren()) do
-            if m:IsA("Model") then
-                local it = items[m]
-                if not it then
-                    -- id lives on ItemId / WeaponId / AttachmentId; several weapons and mags
-                    -- ship with only LootUid and their model name, so fall back to the name
-                    local id = m:GetAttribute("ItemId") or m:GetAttribute("WeaponId") or m:GetAttribute("AttachmentId")
-                    if id == nil then id = m.Name end
-                    id = tostring(id)
-                    it = {
-                        model = m,
-                        id = id,
-                        name = prettifyItem(id),
-                        cat = itemCategory(id, m),
-                        part = m:FindFirstChild("PickBox") or m:FindFirstChild("Root") or m:FindFirstChild("Body"),
-                        label = nil,
-                        lastSeen = now,
-                    }
-                    items[m] = it
-                    itemArrDirty = true
-                end
-                if it then
-                    it.lastSeen = now
-                    if not it.part or not it.part.Parent then
-                        it.part = m:FindFirstChild("PickBox") or m:FindFirstChild("Root") or m:FindFirstChild("Body")
-                    end
-                end
-            end
-        end
-    end
-    for m, it in pairs(items) do
-        if now - it.lastSeen > 1.5 or not m.Parent then
-            killDraw(it.label)
-            items[m] = nil
-            itemArrDirty = true
-        end
-    end
-end
-
-local function destroyVehKit(kit)
-    if not kit or not kit.draw then return end
-    for _, v in pairs(kit.draw) do killDraw(v) end
-    kit.draw = nil
-end
-
-local function createVehKit()
-    local d = {}
-    d.box = newDraw("Square")
-    if d.box then
-        d.box.Filled = false
-        d.box.Thickness = 1
-        d.box.Visible = false
-    end
-    d.hbBg = newDraw("Square")
-    if d.hbBg then
-        d.hbBg.Filled = true
-        d.hbBg.Color = COL.black
-        d.hbBg.Transparency = 0.35
-        d.hbBg.Visible = false
-    end
-    d.hbFg = newDraw("Square")
-    if d.hbFg then
-        d.hbFg.Filled = true
-        d.hbFg.Visible = false
-    end
-    d.name = newDraw("Text")
-    if d.name then
-        d.name.Size = 14
-        d.name.Font = Drawing.Fonts.UI
-        d.name.Center = true
-        d.name.Outline = true
-        d.name.OutlineColor = COL.black
-        d.name.Visible = false
-    end
-    d.dist = newDraw("Text")
-    if d.dist then
-        d.dist.Size = 12
-        d.dist.Font = Drawing.Fonts.UI
-        d.dist.Center = true
-        d.dist.Outline = true
-        d.dist.OutlineColor = COL.black
-        d.dist.Color = COL.white
-        d.dist.Visible = false
-    end
-    d.driver = newDraw("Text")
-    if d.driver then
-        d.driver.Size = 11
-        d.driver.Font = Drawing.Fonts.UI
-        d.driver.Center = true
-        d.driver.Outline = true
-        d.driver.OutlineColor = COL.black
-        d.driver.Visible = false
-    end
-    return { draw = d, hidden = false, v = { vis = {} } }
-end
-
-local function hideVehKit(kit)
-    if not kit or kit.hidden then return end
-    kit.hidden = true
-    kit.v = { vis = {} }
-    for _, obj in pairs(kit.draw) do
-        if obj then obj.Visible = false end
-    end
-end
-
-local function scanVehicles(now)
-    local folder = workspace:FindFirstChild("Vehicles")
-    if folder then
-        for _, m in ipairs(folder:GetChildren()) do
-            if m:IsA("Model") then
-                local v = vehicles[m]
-                if not v then
-                    v = { model = m, lastSeen = now, bbAt = -math.huge }
-                    vehicles[m] = v
-                end
-                v.lastSeen = now
-                v.name = m:GetAttribute("DisplayName") or m.Name
-                v.health = tonumber(m:GetAttribute("Health")) or 0
-                v.maxHealth = tonumber(m:GetAttribute("MaxHealth")) or 1
-                v.driverId = tonumber(m:GetAttribute("DriverUserId")) or 0
-                v.destroyed = m:GetAttribute("Destroyed") == true
-                local primary = m.PrimaryPart or m:FindFirstChild("Chassis")
-                if primary ~= v.primary or now - v.bbAt >= 2 then
-                    v.primary = primary
-                    v.bbAt = now
-                    v.bbRel, v.bbSize = nil, nil
-                    if primary and primary.Parent then
-                        local ok, cf, size = pcall(function() return m:GetBoundingBox() end)
-                        if ok and cf and size then
-                            v.bbRel = primary.CFrame:ToObjectSpace(cf)
-                            v.bbSize = size
-                        end
-                    end
-                end
-            end
-        end
-    end
-    for m, v in pairs(vehicles) do
-        if now - v.lastSeen > 1.2 or not m.Parent then
-            destroyVehKit(v.draw)
-            vehicles[m] = nil
-        end
-    end
-end
-
-
--- ─────────────────────────────────────────────────────────────────── rendering ──
--- Writing a Drawing property crosses into C++ and costs far more than a Lua table
--- compare, so every visibility flag and vector is cached and only written on change.
-
--- Visibility cache: writes .Visible only when the wanted state flips.
-local function kitVis(v, slot, obj, on)
-    if obj == nil then return false end
-    local vis = v.vis
-    if on then
-        if not vis[slot] then
-            vis[slot] = true
-            obj.Visible = true
-        end
+        assetAskQueue[skinId] = nil
         return true
     end
-    if vis[slot] then
-        vis[slot] = false
-        obj.Visible = false
+    local st = assetReq[skinId]
+    if not st then
+        st = { weaponId = weaponId, firstAt = now, nextAskAt = 0, asks = 0 }
+        assetReq[skinId] = st
+    end
+    st.weaponId = weaponId
+    st.lastNeededAt = now
+    if now >= (st.nextAskAt or 0) then
+        st.asks = math.min((st.asks or 0) + 1, 9999)
+        st.nextAskAt = now + ASSET_RETRY_AFTER
+        assetAskQueue[skinId] = true
+        statusMsg = string.format("requested %s (#%d)", skinId, st.asks)
     end
     return false
 end
 
--- Vector2 write cache: v[slot] holds the last written { x, y }.
-local function setVec(v, slot, obj, prop, x, y)
-    local c = v[slot]
-    if c then
-        if c.x == x and c.y == y then return end
-        c.x, c.y = x, y
-    else
-        c = { x = x, y = y }
-        v[slot] = c
+local function pendingAssetCount()
+    local n, now = 0, os.clock()
+    for _, st in pairs(assetReq) do
+        if not st.readyAt and st.lastNeededAt and now - st.lastNeededAt < 10 then n += 1 end
     end
-    obj[prop] = Vector2.new(x, y)
+    return n
 end
 
--- Scalar property write cache (strings, colours, text).
-local function setScalar(v, slot, obj, prop, val)
-    if v[slot] == val then return end
-    v[slot] = val
-    obj[prop] = val
+local function scheduleVmNudge(now)
+    vmNudgeAt = now + 0.1
 end
 
-local SKEL_IDS = { 1, 3, 4, 5, 6 } -- head, left arm, right arm, left leg, right leg
-local SK_ON = { "sk1", "sk2", "sk3", "sk4", "sk5" }
-
-local function renderEnemy(e, cam, now, vp, center, camPos, camMoved)
-    local kit = e.draw
-    local hum = e.hum
-    local alive = (not e.elim) and hum ~= nil and hum.Health > 0 and hum.Parent ~= nil
-    local espOn = cfg.espEnabled == true
-    local chamOn = cfg.chamEnabled == true
-    local show = (espOn or chamOn) and alive
-    if show and cfg.espTeamCheck and localTeam ~= nil and e.team == localTeam then show = false end
-
-    local refPart = e.head or e.torso or e.root
-    local distM = 0
-    if show and refPart then
-        distM = (refPart.Position - camPos).Magnitude * METERS_PER_STUD
-        if distM > cfg.espMaxDist then show = false end
-    else
-        show = false
-    end
-
-    -- Per-part projection cache: re-project only when the camera moved or a part's
-    -- CFrame changed. Rects are reused in place (e.rects[i]).
-    local parts, rects, cfs = e.parts, e.rects, e.cfs
-    local minX, maxX, minY, maxY = math.huge, -math.huge, math.huge, -math.huge
-    if show then
-        local reuse = e.projOk and not camMoved
-        if reuse then
-            for i = 1, CHAM_PARTS do
-                local p = parts[i]
-                if p ~= nil and p.Parent ~= nil then
-                    if cfs[i] ~= p.CFrame then reuse = false break end
-                elseif cfs[i] ~= nil then
-                    reuse = false break
-                end
-            end
-        end
-        if reuse then
-            for i = 1, CHAM_PARTS do
-                local r = rects[i]
-                if r.on then
-                    if r.minX < minX then minX = r.minX end
-                    if r.maxX > maxX then maxX = r.maxX end
-                    if r.minY < minY then minY = r.minY end
-                    if r.maxY > maxY then maxY = r.maxY end
-                end
-            end
-            if minX == math.huge then show = false end
-        else
-            e.projOk = false
-            local okAll, any = true, false
-            for i = 1, CHAM_PARTS do
-                local p = parts[i]
-                local r = rects[i]
-                if p ~= nil and p.Parent ~= nil then
-                    local cf = p.CFrame
-                    cfs[i] = cf
-                    if not projectPart(cf, p.Size * 0.5, r, cam) then
-                        r.on = false
-                        okAll = false
-                        break
-                    end
-                    r.on = true
-                    any = true
-                    if r.minX < minX then minX = r.minX end
-                    if r.maxX > maxX then maxX = r.maxX end
-                    if r.minY < minY then minY = r.minY end
-                    if r.maxY > maxY then maxY = r.maxY end
-                else
-                    cfs[i] = nil
-                    r.on = false
-                end
-            end
-            if okAll and any then
-                e.projOk = true
-            else
-                show = false
-            end
-        end
-        if show and (maxX < -30 or minX > vp.X + 30 or maxY < -30 or minY > vp.Y + 30) then
-            show = false
-        end
-    end
-
-    if not show then
-        if kit then hideEnemyKit(kit) end
-        return
-    end
-
-    if not kit then
-        kit = acquireEnemyKit()
-        e.draw = kit
-    elseif kit.hidden then
-        kit.hidden = false
-    end
-    local d = kit.draw
-    local v = kit.v
-
-    local visKnown = cfg.espVisCheck == true
-    local col = visKnown and (e.vis and C("espExposed") or C("espOccluded")) or C("espNeutral")
-    if v.col ~= col then
-        v.col = col
-        if d.box then d.box.Color = col end
-        if d.tracer then d.tracer.Color = col end
-        if d.name then d.name.Color = col end
-        if d.head then d.head.Color = col end
-        for i = 1, 5 do
-            local ln = d.skel[i]
-            if ln then ln.Color = col end
-        end
-    end
-
-    -- chams: filled silhouette quad per body part, drawn below the ESP strokes
-    local chamCol = (visKnown and not e.vis) and C("chamOccluded") or C("chamExposed")
-    local drawCham = chamOn and (cfg.chamThroughWalls == true or not visKnown or e.vis)
-    local alpha = cfg.chamTransparency
-    for i = 1, CHAM_PARTS do
-        local r = rects[i]
-        if drawCham and r.on then
-            setQuad(d.cham[i], r, chamCol, alpha)
-        else
-            setQuad(d.cham[i], nil, chamCol, alpha)
-        end
-    end
-
-    local x, y = minX, minY
-    local w = math.max(maxX - minX, 1)
-    local h = math.max(maxY - minY, 1)
-    local cx = x + w * 0.5
-
-    -- box
-    if kitVis(v, "box", d.box, espOn and cfg.espBoxes == true) then
-        setVec(v, "boxPos", d.box, "Position", x, y)
-        setVec(v, "boxSize", d.box, "Size", w, h)
-    end
-
-    -- health bar (left of box, anchored bottom)
-    local hbOn = espOn and cfg.espHealth == true and hum ~= nil
-    if kitVis(v, "hbBg", d.hbBg, hbOn) then
-        local bx = x - 6
-        setVec(v, "hbBgPos", d.hbBg, "Position", bx, y)
-        setVec(v, "hbBgSize", d.hbBg, "Size", 3, h)
-        local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-        if kitVis(v, "hbFg", d.hbFg, pct > 0) then
-            local hcol = healthColor(pct)
-            if v.hbCol ~= hcol then
-                v.hbCol = hcol
-                d.hbFg.Color = hcol
-            end
-            setVec(v, "hbFgPos", d.hbFg, "Position", bx, y + h * (1 - pct))
-            setVec(v, "hbFgSize", d.hbFg, "Size", 3, math.max(h * pct, 1))
-        end
-    else
-        kitVis(v, "hbFg", d.hbFg, false)
-    end
-
-    -- name
-    if kitVis(v, "name", d.name, espOn and cfg.espNames == true) then
-        setScalar(v, "nameText", d.name, "Text", tostring(e.disp or e.model.Name))
-        setVec(v, "namePos", d.name, "Position", cx, y - 10)
-    end
-
-    -- distance
-    if kitVis(v, "dist", d.dist, espOn and cfg.espDistance == true) then
-        local dm = math.floor(distM + 0.5)
-        if v.distInt ~= dm then
-            v.distInt = dm
-            d.dist.Text = string.format("%dm", dm)
-        end
-        setVec(v, "distPos", d.dist, "Position", cx, y + h + 9)
-        setScalar(v, "distCol", d.dist, "Color", C("espText"))
-    end
-
-    -- tracer from bottom-centre
-    if kitVis(v, "tracer", d.tracer, espOn and cfg.espTracers == true) then
-        setVec(v, "trFrom", d.tracer, "From", center.X, vp.Y)
-        setVec(v, "trTo", d.tracer, "To", cx, y + h)
-    end
-
-    -- head dot (centre of the projected head rect; no extra raycast/projection)
-    local r1 = rects[1]
-    if kitVis(v, "head", d.head, espOn and cfg.espHeadDot == true and parts[1] ~= nil and r1.on == true) then
-        setVec(v, "headPos", d.head, "Position", (r1.minX + r1.maxX) * 0.5, (r1.minY + r1.maxY) * 0.5)
-    end
-
-    -- skeleton: torso rect centre to head/arms/legs rect centres
-    local r2 = rects[2]
-    local skelOn = espOn and cfg.espSkeleton == true and parts[2] ~= nil and r2.on == true
-    if skelOn then
-        local tx = (r2.minX + r2.maxX) * 0.5
-        local ty = (r2.minY + r2.maxY) * 0.5
-        local sf, st = v.skFrom, v.skTo
-        if not sf then
-            sf, st = {}, {}
-            v.skFrom, v.skTo = sf, st
-        end
-        for i = 1, 5 do
-            local ln = d.skel[i]
-            local idx = SKEL_IDS[i]
-            local r = rects[idx]
-            local on = ln ~= nil and parts[idx] ~= nil and r.on == true
-            if kitVis(v, SK_ON[i], ln, on) then
-                local px = (r.minX + r.maxX) * 0.5
-                local py = (r.minY + r.maxY) * 0.5
-                local cf = sf[i]
-                if not cf then cf = { x = 0, y = 0 }; sf[i] = cf end
-                if cf.x ~= tx or cf.y ~= ty then
-                    cf.x, cf.y = tx, ty
-                    ln.From = Vector2.new(tx, ty)
-                end
-                local ct = st[i]
-                if not ct then ct = { x = 0, y = 0 }; st[i] = ct end
-                if ct.x ~= px or ct.y ~= py then
-                    ct.x, ct.y = px, py
-                    ln.To = Vector2.new(px, py)
-                end
-            end
-        end
-    else
-        for i = 1, 5 do
-            kitVis(v, SK_ON[i], d.skel[i], false)
-        end
-    end
+local function nudgeViewmodel(now)
+    if vmNudgeAt <= 0 or now < vmNudgeAt then return end
+    vmNudgeAt = 0
+    if not ViewmodelSvc or type(ViewmodelSvc.onEquip) ~= "function" then return end
+    pcall(ViewmodelSvc.onEquip, nil, nil, nil)
+    nudgeCount += 1
 end
 
--- Items are rendered in slices (ITEM_SLICE per frame, rotating) so a dense loot
--- field costs a bounded number of projections per frame. Text / position / colour
--- writes are cached per item.
-local function renderItems(cam, vp, camPos)
-    local n = #itemArr
-    if itemArrDirty then
-        itemArrDirty = false
-        n = 0
-        for _, it in pairs(items) do
-            n += 1
-            itemArr[n] = it
-        end
-        for i = n + 1, #itemArr do itemArr[i] = nil end
-    end
-    if n == 0 then return end
-    if cfg.itemEsp ~= true then
-        for i = 1, n do
-            local it = itemArr[i]
-            if it.shown then
-                it.shown = false
-                if it.label then it.label.Visible = false end
-            end
-        end
-        return
-    end
-    local count = n > ITEM_SLICE and ITEM_SLICE or n
-    local cur = itemCursor
-    if cur >= n then cur = 0 end
-    local last = cur + count
-    if last > n then last = n end
-    itemCursor = last >= n and 0 or last
-    local maxDist = cfg.itemMaxDist
-    local vpX, vpY = vp.X, vp.Y
-    for idx = cur + 1, last do
-        local it = itemArr[idx]
-        local part = it.part
-        local show = part ~= nil and part.Parent ~= nil and cfg[CAT_FLAG[it.cat] or "itemCatOther"] == true
-        local posX, posY, distM
-        if show then
-            local world = part.Position + Vector3.new(0, 0.7, 0)
-            local sp = cam:WorldToViewportPoint(world)
-            if sp.Z <= 0 then
-                show = false
-            else
-                distM = (world - camPos).Magnitude * METERS_PER_STUD
-                posX, posY = sp.X, sp.Y
-                if distM > maxDist or posX < -60 or posX > vpX + 60 or posY < -40 or posY > vpY + 40 then
-                    show = false
-                end
-            end
-        end
-        if show then
-            local label = it.label
-            if not label then
-                label = newDraw("Text")
-                if label then
-                    label.Size = 13
-                    label.Font = Drawing.Fonts.UI
-                    label.Center = false
-                    label.Outline = true
-                    label.OutlineColor = COL.black
-                    it.label = label
-                end
-            end
-            if label then
-                local dm = math.floor(distM + 0.5)
-                if it.dInt ~= dm then
-                    it.dInt = dm
-                    label.Text = string.format("%s [%dm]", it.name, dm)
-                end
-                local lx, ly = posX + 8, posY - 7
-                if it.px ~= lx or it.py ~= ly then
-                    it.px, it.py = lx, ly
-                    label.Position = Vector2.new(lx, ly)
-                end
-                local col = C(CAT_COLOR_KEY[it.cat] or "itemOther")
-                if it.ckey ~= col then
-                    it.ckey = col
-                    label.Color = col
-                end
-                if not it.shown then
-                    it.shown = true
-                    label.Visible = true
-                end
-            end
-        elseif it.shown then
-            it.shown = false
-            if it.label then it.label.Visible = false end
-        end
-    end
-end
+-- ─────────────────────────────────────────── skin applier: LP + CombatGear ──
+local gearInfo = {} -- [item] = { weapon, origHad, origVal, applied, trigger, phase, nextAt, target }
+local lpInfo = {}   -- [weaponId] = { had, val }
 
--- Vehicle bounding box = primary.CFrame * v.bbRel (cached in scanVehicles); projection
--- is skipped while the camera and the box transform are unchanged.
-local function renderVehicles(cam, vp, camPos, camMoved)
-    local vehOn = cfg.vehEsp == true
-    for m, v in pairs(vehicles) do
-        local kit = v.draw
-        local primary = v.primary
-        local show = vehOn and primary ~= nil and primary.Parent ~= nil and m.Parent ~= nil and v.bbRel ~= nil
-        local distM = 0
-        if show then
-            distM = (primary.Position - camPos).Magnitude * METERS_PER_STUD
-            if distM > cfg.vehMaxDist then show = false end
-        end
-        local rect = v.rect
-        if not rect then rect = {}; v.rect = rect end
-        if show then
-            local pcf = primary.CFrame
-            local reuse = v.projOk == true and not camMoved
-                and v.projPrimary == pcf and v.projSize == v.bbSize and v.projRel == v.bbRel
-            if reuse then
-                -- cached rect still valid
-            else
-                v.projOk = false
-                local cf = pcf * v.bbRel
-                if projectPart(cf, v.bbSize * 0.5, rect, cam) then
-                    v.projOk = true
-                    v.projPrimary, v.projSize, v.projRel = pcf, v.bbSize, v.bbRel
-                else
-                    show = false
-                end
-            end
-            if show and (rect.maxX < -40 or rect.minX > vp.X + 40 or rect.maxY < -40 or rect.minY > vp.Y + 40) then
-                show = false
-            end
-        end
-
-        if not show then
-            if kit then hideVehKit(kit) end
-        else
-            if not kit then
-                kit = createVehKit()
-                v.draw = kit
-            elseif kit.hidden then
-                kit.hidden = false
-            end
-            local d = kit.draw
-            local kv = kit.v
-            local col
-            if v.destroyed then
-                col = C("vehDestroyed")
-            elseif v.driverId ~= 0 then
-                col = C("vehOccupied")
-            else
-                col = C("vehEmpty")
-            end
-            local x, y = rect.minX, rect.minY
-            local w = math.max(rect.maxX - rect.minX, 1)
-            local h = math.max(rect.maxY - rect.minY, 1)
-            local cx = x + w * 0.5
-
-            if kv.col ~= col then
-                kv.col = col
-                if d.box then d.box.Color = col end
-                if d.name then d.name.Color = col end
-            end
-            if kitVis(kv, "box", d.box, true) then
-                setVec(kv, "boxPos", d.box, "Position", x, y)
-                setVec(kv, "boxSize", d.box, "Size", w, h)
-            end
-            if kitVis(kv, "name", d.name, true) then
-                setScalar(kv, "nameText", d.name, "Text", tostring(v.name or m.Name))
-                setVec(kv, "namePos", d.name, "Position", cx, y - 10)
-            end
-            if kitVis(kv, "dist", d.dist, true) then
-                local dm = math.floor(distM + 0.5)
-                if kv.distInt ~= dm then
-                    kv.distInt = dm
-                    d.dist.Text = string.format("%dm", dm)
-                end
-                setVec(kv, "distPos", d.dist, "Position", cx, y + h + 9)
-                setScalar(kv, "distCol", d.dist, "Color", C("espText"))
-            end
-            if kitVis(kv, "driver", d.driver, cfg.vehDriver == true) then
-                local driverText = "Empty"
-                if v.driverId ~= 0 then
-                    local plr = Players:GetPlayerByUserId(v.driverId)
-                    driverText = plr and plr.DisplayName or ("User " .. tostring(v.driverId))
-                end
-                setScalar(kv, "drvText", d.driver, "Text", "Driver: " .. driverText)
-                setVec(kv, "drvPos", d.driver, "Position", cx, y + h + 23)
-                setScalar(kv, "drvCol", d.driver, "Color", v.driverId ~= 0 and C("vehOccupied") or C("espText"))
-            end
-            if kitVis(kv, "hbBg", d.hbBg, cfg.vehHealth == true) then
-                local pct = math.clamp((v.health or 0) / math.max(v.maxHealth or 1, 1), 0, 1)
-                local bx = x - 6
-                setVec(kv, "hbBgPos", d.hbBg, "Position", bx, y)
-                setVec(kv, "hbBgSize", d.hbBg, "Size", 3, h)
-                if kitVis(kv, "hbFg", d.hbFg, pct > 0) then
-                    local hcol = healthColor(pct)
-                    if kv.hbCol ~= hcol then
-                        kv.hbCol = hcol
-                        d.hbFg.Color = hcol
-                    end
-                    setVec(kv, "hbFgPos", d.hbFg, "Position", bx, y + h * (1 - pct))
-                    setVec(kv, "hbFgSize", d.hbFg, "Size", 3, math.max(h * pct, 1))
-                end
-            else
-                kitVis(kv, "hbFg", d.hbFg, false)
-            end
-        end
-    end
-end
-
--- ─────────────────────────────────────────────────────────────────────────── aim ──
-local fovCircle = newDraw("Circle")
-if fovCircle then
-    fovCircle.Filled = false
-    fovCircle.Thickness = 1.5
-    fovCircle.Color = C("aimFovRing")
-    fovCircle.Transparency = 0.35
-    fovCircle.Visible = false
-end
-local aimLine = newDraw("Line")
-if aimLine then
-    aimLine.Thickness = 1.5
-    aimLine.Color = C("aimFovRing")
-    aimLine.Visible = false
-end
-local aimPointCircle = newDraw("Circle")
-if aimPointCircle then
-    aimPointCircle.Filled = false
-    aimPointCircle.Thickness = 1.5
-    aimPointCircle.Color = C("aimFovRing")
-    aimPointCircle.Visible = false
-end
-local aimPointDot = newDraw("Circle")
-if aimPointDot then
-    aimPointDot.Filled = true
-    aimPointDot.Radius = 2
-    aimPointDot.Color = C("aimDot")
-    aimPointDot.Visible = false
-end
-
-local aimToggled = false
-local aimAccX, aimAccY = 0, 0
-local currentTarget = nil -- { e, part, partName, world, screen, distM, pix, health }
-local currentTargetActive = false
-
--- Trigger bot state: one native press held for TRIGGER_HOLD_S, then released.
-local TRIGGER_COOLDOWN = 0.12
-local TRIGGER_HOLD_S = 0.04
-local triggerHeld = false
-local triggerReleaseAt = nil
-local triggerSince = nil
-local triggerTarget = nil
-local triggerLast = -math.huge
-local triggerCount = 0
-
-local function releaseTrigger()
-    if triggerHeld then
-        if type(mouse1release) == "function" then pcall(mouse1release) end
-        triggerHeld = false
-    end
-    triggerReleaseAt = nil
-    triggerSince = nil
-    triggerTarget = nil
-end
-
-local menuOpen = false -- forward declaration (set by menu section)
-
-local function aimKeyHeld()
-    local mode = cfg.aimKeyMode
-    if mode == "Always" then return true end
-    if mode == "Hold RMB" then return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) end
-    if mode == "Toggle RMB" then return aimToggled end
-    return false
-end
-
-local AIM_PART_KEYS = {
-    ["Head"] = "head",
-    ["Torso"] = "torso",
-    ["Root"] = "root",
-    ["Left Arm"] = "la",
-    ["Right Arm"] = "ra",
-    ["Left Leg"] = "ll",
-    ["Right Leg"] = "rl",
-}
-local AIM_PART_ORDER = { "Head", "Torso", "Root", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }
-
--- Projects one body part with prediction / drop compensation into the reusable
--- `out` slot. Returns nil when the part is missing, beyond aimMaxDist, behind the
--- camera, or outside the FOV radius.
-local function aimCandidate(e, part, partName, cam, center, localVel, speedStuds, camPos, out)
-    if part == nil or part.Parent == nil then return nil end
-    local world = part.Position
-    local distStuds = (world - camPos).Magnitude
-    local distM = distStuds * METERS_PER_STUD
-    if distM > cfg.aimMaxDist then return nil end
-    local t = distStuds / speedStuds
-    if cfg.aimPrediction then
-        world = world + (part.AssemblyLinearVelocity - localVel) * t
-    end
-    if cfg.aimDrop then
-        world = world + Vector3.new(0, 0.5 * WEAPON_GRAVITY * t * t * cfg.aimDropMult, 0)
-    end
-    local sp = cam:WorldToViewportPoint(world)
-    if sp.Z <= 0 then return nil end
-    local sx, sy = sp.X, sp.Y
-    local dx, dy = sx - center.X, sy - center.Y
-    local pix = math.sqrt(dx * dx + dy * dy)
-    if pix > cfg.aimFov then return nil end
-    out.e = e
-    out.part = part
-    out.partName = partName
-    out.world = world
-    out.screenX = sx
-    out.screenY = sy
-    out.distM = distM
-    out.pix = pix
-    out.health = e.hum.Health
-    return out
-end
-
--- Best-first target search: score every on-screen candidate first, sort by the
--- configured priority, then raycast wall checks in that order until one is visible.
--- Sticky target is evaluated first. Candidate tables are pooled per enemy so a scan
--- allocates nothing after warm-up.
-local aimPicks = {}
-local function aimByPix(a, b)
-    return a.pix < b.pix
-end
-
-local function findAimTarget(cam, center)
-    local camPos = cam.CFrame.Position
-    local origin = camPos
-    if cfg.aimThirdPerson and localHead and localHead.Parent then
-        origin = localHead.Position
-    end
-    local localVel = Vector3.zero
-    if localRoot and localRoot.Parent then
-        localVel = localRoot.AssemblyLinearVelocity
-    end
-    local speedStuds = math.max(cfg.aimBulletSpeed, 1) * STUDS_PER_METER
-    local auto = cfg.aimPart == "Auto"
-    local fixedKey = AIM_PART_KEYS[cfg.aimPart] or "head"
-    local priority = cfg.aimPriority
-    local teamCheck = cfg.aimTeamCheck == true and localTeam ~= nil
-    local ffCheck = cfg.aimIgnoreForceField == true
-    local stickyE = (cfg.aimSticky == true and currentTarget ~= nil) and currentTarget.e or nil
-    local stickySeen = false
-    local picks, np = aimPicks, 0
-    local partCount = #AIM_PART_ORDER
-    -- Hard cap on visibility raycasts per call so a full server stays smooth.
-    local wallBudget = 24
-
-    for _, e in pairs(enemies) do
-        local hum = e.hum
-        if (not e.elim) and hum ~= nil and hum.Health > 0 and hum.Parent ~= nil
-            and not (teamCheck and e.team == localTeam)
-            and not (ffCheck and e.ff) then
-            local sub = e.aimCands
-            if not sub then sub = {}; e.aimCands = sub end
-            local pool = e.aimPool
-            if not pool then pool = {}; e.aimPool = pool end
-            local n = 0
-            if auto then
-                for idx = 1, partCount do
-                    local slot = pool[idx]
-                    if not slot then slot = {}; pool[idx] = slot end
-                    local name = AIM_PART_ORDER[idx]
-                    local c = aimCandidate(e, e[AIM_PART_KEYS[name]], name, cam, center, localVel, speedStuds, camPos, slot)
-                    if c then
-                        n += 1
-                        sub[n] = c
-                    end
-                end
-            else
-                local part = e[fixedKey]
-                if part == nil and fixedKey == "head" then part = e.torso
-                elseif part == nil and fixedKey == "torso" then part = e.head end
-                local slot = pool[1]
-                if not slot then slot = {}; pool[1] = slot end
-                local c = aimCandidate(e, part, cfg.aimPart, cam, center, localVel, speedStuds, camPos, slot)
-                if c then
-                    n = 1
-                    sub[1] = c
-                end
-            end
-            sub[n + 1] = nil
-            if n > 1 then table.sort(sub, aimByPix) end
-            if n > 0 then
-                if stickyE ~= nil and stickyE == e then
-                    stickySeen = true
-                else
-                    local chosen = sub[1]
-                    local score
-                    if priority == "Distance" then score = chosen.distM
-                    elseif priority == "Lowest Health" then score = chosen.health
-                    else score = chosen.pix end
-                    np += 1
-                    local pick = picks[np]
-                    if not pick then pick = {}; picks[np] = pick end
-                    pick.cands = sub
-                    pick.e = e
-                    pick.score = score
-                    pick.pix = chosen.pix
-                end
-            end
-        end
-    end
-
-    local wallCheck = cfg.aimWallCheck == true
-    if stickySeen then
-        local sc = stickyE.aimCands
-        if not wallCheck then return sc[1] end
-        for i = 1, #sc do
-            if wallBudget <= 0 then break end
-            wallBudget -= 1
-            if not rayBlocked(origin, sc[i].world, stickyE.model) then return sc[i] end
-        end
-    end
-    if np == 0 then return nil end
-    if np > 1 then
-        table.sort(picks, function(a, b)
-            if a.score ~= b.score then return a.score < b.score end
-            return a.pix < b.pix
-        end)
-    end
-    if not wallCheck then return picks[1].cands[1] end
-    for i = 1, np do
-        local cands = picks[i].cands
-        if cands ~= nil then
-            local model = picks[i].e.model
-            for j = 1, #cands do
-                if wallBudget <= 0 then return nil end
-                wallBudget -= 1
-                local c = cands[j]
-                if not rayBlocked(origin, c.world, model) then return c end
-            end
-        end
+local function findTrigger(item)
+    local ok, kids = pcall(function() return item:GetChildren() end)
+    if not ok then return nil end
+    for _, c in ipairs(kids) do
+        if c.Name == TRIGGER_NAME and c:IsA("BasePart") then return c end
     end
     return nil
 end
 
-local AIM_DEADZONE_PX = 0.75
-local IDLE_SCAN_INTERVAL = 0.1 -- idle target refresh cadence; live scan runs every frame
-local lastIdleScan = -math.huge
-local aimSens = 50
-local aimVertMul = 1
-local aimInvertY = false
-local aimSettingsAt = -math.huge
+local function newTrigger()
+    local trig = Instance.new("Part")
+    trig.Name = TRIGGER_NAME
+    trig.Anchored = true
+    trig.CanCollide = false
+    trig.CanQuery = false
+    trig.CanTouch = false
+    trig.Massless = true
+    trig.CastShadow = false
+    trig.Transparency = 1
+    trig.Size = Vector3.new(0.05, 0.05, 0.05)
+    return trig
+end
 
--- Pull the player's live look settings; same keys CameraClientService.sens()/readDelta() read.
-local function refreshAimSettings(now)
-    if now - aimSettingsAt < 0.25 then return end
-    aimSettingsAt = now
-    if not hasGameSettings then return end
-    local ok, sens, vmul, inv = pcall(function()
-        local s = tonumber(settingsSvc.get("Sensitivity")) or 50
-        if settingsSvc.get("UniversalSensitivity") == false and cameraSvc and type(cameraSvc.getMode) == "function" then
-            local mode = cameraSvc.getMode()
-            if mode == "Aim" then
-                s = tonumber(settingsSvc.get("SensAim")) or s
-            elseif mode == "FPP" then
-                s = tonumber(settingsSvc.get("SensFPP")) or s
-            elseif mode == "Free" then
-                s = tonumber(settingsSvc.get("SensFreeLook")) or s
+local function getGear()
+    local char = LP.Character
+    if not char then return nil end
+    local g = char:FindFirstChild("CombatGear")
+    if not g then
+        local ok, r = pcall(function() return char:FindFirstChild("CombatGear", true) end)
+        if ok then g = r end
+    end
+    return g
+end
+
+local function weaponIdOf(item)
+    local w = nil
+    pcall(function() w = item:GetAttribute("WeaponId") end)
+    if type(w) == "string" and w ~= "" then return w end
+    local n = item.Name
+    if type(n) ~= "string" then return nil end
+    if skinsByWeapon[n] then return n end
+    local base = n:match("^([^:]+)")
+    if base and skinsByWeapon[base] then return base end
+    return n
+end
+
+-- Restore one CombatGear item to the attribute value it had before this script touched it.
+-- With rebuild=true the TppGuns watcher is forced to rebuild the original visual by
+-- unparenting the item, destroying the marker and parenting it back (verified live).
+local function restoreGearItem(item, st, rebuild)
+    local orig = nil
+    if st.origHad then orig = st.origVal end
+    pcall(function() item:SetAttribute("SkinId", orig) end)
+    local trig = st.trigger
+    if trig == nil or trig.Parent ~= item then trig = findTrigger(item) end
+    if trig ~= nil and trig.Parent == item then
+        local parent = nil
+        pcall(function() parent = item.Parent end)
+        if rebuild and parent ~= nil then
+            pcall(function() item.Parent = nil end)
+            pcall(function() trig:Destroy() end)
+            pcall(function() item.Parent = parent end)
+        else
+            pcall(function() trig:Destroy() end)
+        end
+    end
+end
+
+local function restoreAllGear(allowRebuild)
+    local list = {}
+    for item, st in pairs(gearInfo) do
+        list[#list + 1] = { item, st }
+    end
+    table.clear(gearInfo)
+    local gear = getGear()
+    for _, e in ipairs(list) do
+        local can = false
+        if allowRebuild and gear then
+            pcall(function() can = e[1].Parent == gear end)
+        end
+        restoreGearItem(e[1], e[2], can)
+    end
+end
+
+local function processLP(ready, now)
+    local vmChanged = false
+    for weapon, skin in pairs(ready) do
+        local attr = "Skin_" .. weapon
+        local info = lpInfo[weapon]
+        local cur = LP:GetAttribute(attr)
+        if not info then
+            info = { had = cur ~= nil, val = cur }
+            lpInfo[weapon] = info
+        end
+        if cur ~= skin then
+            pcall(function() LP:SetAttribute(attr, skin) end)
+            vmChanged = true
+        end
+    end
+    local removeList = {}
+    for weapon, info in pairs(lpInfo) do
+        if not ready[weapon] then
+            local chosen = cfg.enabled and cfg.weaponSkins[weapon] or nil
+            local validChosen = type(chosen) == "string" and isValidSkin(weapon, chosen)
+            -- a valid pick that is still streaming stays pending; only a cleared pick restores
+            if not validChosen then
+                local attr = "Skin_" .. weapon
+                local orig = nil
+                if info.had then orig = info.val end
+                if LP:GetAttribute(attr) ~= orig then
+                    pcall(function() LP:SetAttribute(attr, orig) end)
+                    vmChanged = true
+                end
+                removeList[#removeList + 1] = weapon
             end
         end
-        return s, tonumber(settingsSvc.get("VerticalMultiplier")) or 1, settingsSvc.get("InvertY") == true
+    end
+    for _, weapon in ipairs(removeList) do
+        lpInfo[weapon] = nil
+    end
+    if vmChanged then scheduleVmNudge(now) end
+end
+
+local function processGearItem(item, weaponId, ready, now)
+    local chosen = ready[weaponId]
+    if chosen then
+        local state = gearInfo[item]
+        if not state then
+            local raw = nil
+            pcall(function() raw = item:GetAttribute("SkinId") end)
+            state = {
+                weapon = weaponId,
+                origHad = raw ~= nil,
+                origVal = raw,
+                applied = nil,
+                trigger = nil,
+                phase = "idle",
+                nextAt = 0,
+            }
+            gearInfo[item] = state
+        end
+        state.target = chosen
+        if state.phase == "readd" then
+            if now >= state.nextAt then pcall(function() item:SetAttribute("SkinId", chosen) end)
+                local old = findTrigger(item)
+                if old then pcall(function() old:Destroy() end) end
+                local trig = newTrigger()
+                local ok = pcall(function() trig.Parent = item end)
+                if ok and trig.Parent == item then
+                    state.trigger = trig
+                    state.applied = chosen
+                    state.phase = "idle"
+                    state.nextAt = now + 0.15
+                    statusMsg = "applied " .. weaponId .. " -> " .. chosen
+                    scheduleVmNudge(now)
+                else
+                    pcall(function() trig:Destroy() end)
+                    state.trigger = nil
+                    state.phase = "idle"
+                    state.nextAt = now + 0.1
+                end
+            end
+            return
+        end
+        if now < state.nextAt then return end
+        local trig = state.trigger
+        if trig and trig.Parent ~= item then
+            trig = nil
+            state.trigger = nil
+        end
+        local attrNow = nil
+        pcall(function() attrNow = item:GetAttribute("SkinId") end)
+        local need = state.applied ~= chosen or attrNow ~= chosen or trig == nil
+        if not need then return end
+        if trig ~= nil then
+            pcall(function() trig:Destroy() end)
+            state.trigger = nil
+            pcall(function() item:SetAttribute("SkinId", chosen) end)
+            state.applied = nil
+            state.phase = "readd"
+            state.nextAt = now + 0.08
+        else
+            pcall(function() item:SetAttribute("SkinId", chosen) end)
+            local newT = newTrigger()
+            local ok = pcall(function() newT.Parent = item end)
+            if ok and newT.Parent == item then
+                state.trigger = newT
+                state.applied = chosen
+                state.nextAt = now + 0.15
+                statusMsg = "applied " .. weaponId .. " -> " .. chosen
+                scheduleVmNudge(now)
+            else
+                pcall(function() newT:Destroy() end)
+                state.nextAt = now + 0.1
+            end
+        end
+    else
+        local state = gearInfo[item]
+        if state then
+            local chosenCfg = cfg.enabled and cfg.weaponSkins[weaponId] or nil
+            local validChosen = type(chosenCfg) == "string" and isValidSkin(weaponId, chosenCfg)
+            -- a still-streaming replacement keeps whatever is currently shown; only a cleared pick restores
+            if not validChosen then
+                gearInfo[item] = nil
+                restoreGearItem(item, state, true)
+                statusMsg = "restored " .. weaponId
+            end
+        end
+    end
+end
+
+local function processGear(ready, now)
+    local gear = getGear()
+    local present = {}
+    if gear then
+        local ok, kids = pcall(function() return gear:GetChildren() end)
+        if ok then
+            for _, item in ipairs(kids) do
+                local weaponId = weaponIdOf(item)
+                if weaponId and skinsByWeapon[weaponId] then
+                    local hasHolster = false
+                    pcall(function() hasHolster = item:FindFirstChild("HolsterRoot") ~= nil end)
+                    local hasAttr = false
+                    pcall(function() hasAttr = item:GetAttribute("WeaponId") ~= nil end)
+                    if hasHolster or hasAttr then
+                        present[item] = true
+                        processGearItem(item, weaponId, ready, now)
+                    end
+                end
+            end
+        end
+    end
+    local stale = {}
+    for item in pairs(gearInfo) do
+        if not present[item] then stale[#stale + 1] = item end
+    end
+    for _, item in ipairs(stale) do
+        local st = gearInfo[item]
+        gearInfo[item] = nil
+        local canRebuild = false
+        pcall(function() canRebuild = gear ~= nil and item.Parent == gear end)
+        restoreGearItem(item, st, canRebuild)
+    end
+end
+
+local function processSkinChanger(now)
+    local ready = {}
+    if cfg.enabled then
+        for weapon, skin in pairs(cfg.weaponSkins) do
+            if type(weapon) == "string" and type(skin) == "string" and skin ~= "" and skinsByWeapon[weapon] then
+                local isReady = ensureSkinAsset(weapon, skin, now)
+                if isReady then ready[weapon] = skin end
+            end
+        end
+    end
+    processLP(ready, now)
+    processGear(ready, now)
+end
+
+-- ─────────────────────────────────────────────── loot overlay manager ──
+local activeLoot = {}      -- [loot model] = { weaponId, skin, overlay, hidden, createdAt }
+local templates = {}       -- [weaponId .. "|" .. skinId] = { model, tick }
+local failedTemplates = {} -- [key] = { at, err }
+local lootTick = 0
+local lootScanned = 0
+local lootPoolCount = 0
+local lastLootErr = nil
+local lootDirty = true
+local nextLootAt = 0
+local TEMPLATE_CAP = 40
+
+local STRIP_CLASSES = {
+    Beam = true, Trail = true, ParticleEmitter = true, Fire = true, Smoke = true,
+    Sparkles = true, Light = true, Attachment = true, Highlight = true,
+    PointLight = true, SpotLight = true, SurfaceLight = true,
+}
+
+local function hashString(s)
+    local h = 5381
+    for i = 1, #s do
+        h = (h * 33 + string.byte(s, i)) % 2147483647
+    end
+    return h
+end
+
+local function pickLootSkin(m, weaponId)
+    -- Sync: the ground skin for a weapon is the same skin the hand wears.
+    -- Only when the hand has no pick (or Skin Changer is off) does Auto choose one.
+    if cfg.lootMode ~= "Auto" then
+        local synced = cfg.enabled and chosenSkinFor(weaponId) or nil
+        if synced then return synced end
+    end
+    -- Auto: Legendary/Mythic only; weapons with neither use their highest available tier.
+    local list = topSkinsByWeapon[weaponId]
+    if not list or #list == 0 then list = skinsByWeapon[weaponId] end
+    if not list or #list == 0 then return nil end
+    local uid = nil
+    pcall(function() uid = m:GetAttribute("LootUid") end)
+    if uid == nil then uid = m.Name end
+    local h = hashString(tostring(weaponId) .. ":" .. tostring(uid) .. ":" .. tostring(cfg.lootSalt or 1))
+    return list[(h % #list) + 1].id
+end
+
+local function destroyTemplate(key)
+    local t = templates[key]
+    if t then
+        if t.model then pcall(function() t.model:Destroy() end) end
+        templates[key] = nil
+    end
+end
+
+local function evictTemplatesIfNeeded()
+    local n = 0
+    for _ in pairs(templates) do n += 1 end
+    while n > TEMPLATE_CAP do
+        local oldestKey, oldestTick = nil, math.huge
+        for k, t in pairs(templates) do
+            if t.tick < oldestTick then
+                oldestKey, oldestTick = k, t.tick
+            end
+        end
+        if not oldestKey then break end
+        destroyTemplate(oldestKey)
+        n -= 1
+    end
+end
+
+local function getTemplate(weaponId, skin, now)
+    local key = weaponId .. "|" .. skin
+    local rec = templates[key]
+    if rec and rec.model then
+        rec.tick = lootTick
+        return rec.model
+    end
+    local failed = failedTemplates[key]
+    if failed and now - failed.at < 10 then return nil end
+    if not WeaponRig or type(WeaponRig.build) ~= "function" then return nil end
+
+    local ok, built = pcall(function()
+        return WeaponRig.build(weaponId, nil, { castShadow = false, skin = skin })
     end)
-    if ok then
-        aimSens = math.clamp(sens, 1, 100)
-        aimVertMul = (vmul > 0.05) and vmul or 1
-        aimInvertY = inv == true
+    if not ok or not built or typeof(built) ~= "Instance" or not built:IsA("Model") then
+        failedTemplates[key] = { at = now, err = tostring(built) }
+        lastLootErr = "build failed " .. key .. ": " .. tostring(built)
+        return nil
+    end
+    pcall(function() built.Parent = nil end)
+
+    -- Scale before FX stripping so the bounding box matches the verified loot alignment.
+    local scaleOk, scaleErr = pcall(function() built:ScaleTo(0.8) end)
+    if not scaleOk then
+        lastLootErr = "ScaleTo failed " .. key .. ": " .. tostring(scaleErr)
+    end
+
+    for _, d in ipairs(built:GetDescendants()) do
+        if STRIP_CLASSES[d.ClassName] then
+            pcall(function() d:Destroy() end)
+        end
+    end
+    for _, d in ipairs(built:GetDescendants()) do
+        if d:IsA("BasePart") then
+            pcall(function()
+                d.Anchored = true
+                d.CanCollide = false
+                d.CanQuery = false
+                d.CanTouch = false
+                d.Massless = true
+                d.CastShadow = false
+            end)
+        end
+    end
+    built.Name = TEMPLATE_NAME
+    pcall(function() built.Parent = nil end)
+
+    templates[key] = { model = built, tick = lootTick }
+    failedTemplates[key] = nil
+    -- prune expired failure records
+    local fkeys = {}
+    for k in pairs(failedTemplates) do fkeys[#fkeys + 1] = k end
+    if #fkeys > 64 then
+        for _, k in ipairs(fkeys) do
+            if now - failedTemplates[k].at > 30 then failedTemplates[k] = nil end
+        end
+    end
+    evictTemplatesIfNeeded()
+    return built
+end
+
+local function releaseLoot(m)
+    local st = activeLoot[m]
+    if not st then return end
+    activeLoot[m] = nil
+    for part, tr in pairs(st.hidden) do
+        pcall(function()
+            if part.Parent ~= nil then part.Transparency = tr end
+        end)
+    end
+    if st.overlay then
+        pcall(function() st.overlay:Destroy() end)
     end
 end
 
--- Degrees of camera rotation per mouse pixel for the current FOV, aspect and sensitivity.
--- Mirrors CameraClientService.sens(): BaseDegPerPixel * (Sens/50) * clamp(tan(vFov/2) /
--- (tan(rad(80)/2) / min(aspect, 16/9)), 0.02, 1.5).
-local function degPerMousePx(cam, vp)
-    local fov = tonumber(cam.FieldOfView) or 70
-    local aspect = math.clamp(vp.X / math.max(vp.Y, 1), 0.01, CAM_REF_MAX_ASPECT)
-    local tanHalf = math.tan(math.rad(fov) * 0.5)
-    local refTanHalf = math.tan(math.rad(CAM_REF_HFOV_DEG) * 0.5) / aspect
-    local factor = math.clamp(tanHalf / math.max(refTanHalf, 1e-4), 0.02, 1.5)
-    return CAM_BASE_DEG_PER_PX * (aimSens / 50) * factor
+local function clearLoot(destroyAll)
+    local models = {}
+    for m in pairs(activeLoot) do models[#models + 1] = m end
+    for _, m in ipairs(models) do releaseLoot(m) end
+    table.clear(activeLoot)
+    if destroyAll then
+        local keys = {}
+        for k in pairs(templates) do keys[#keys + 1] = k end
+        for _, k in ipairs(keys) do destroyTemplate(k) end
+        table.clear(templates)
+        table.clear(failedTemplates)
+    end
 end
 
-local function focusReady()
-    return isrbxactive() and UIS:GetFocusedTextBox() == nil
+local function isOverlayAlive(st, m)
+    local ov = st.overlay
+    if not ov then return false end
+    local ok, parent = pcall(function() return ov.Parent end)
+    return ok and parent == m
 end
 
-local function updateAim(cam, center, dt, vp)
-    local now = os.clock()
-    local canScan = (cfg.aimEnabled == true or cfg.triggerEnabled == true) and not menuOpen
-    local target = nil
-    local keyHeld = false
-    if canScan then
-        keyHeld = aimKeyHeld()
-        -- live scan every frame only when the aim key / trigger path can act now;
-        -- otherwise refresh the highlight target at IDLE_SCAN_INTERVAL (10 Hz)
-        local live = (cfg.aimEnabled == true and keyHeld)
-            or (cfg.triggerEnabled == true and (cfg.triggerOnlyAim ~= true or keyHeld))
-        if live or (now - lastIdleScan) >= IDLE_SCAN_INTERVAL then
-            lastIdleScan = now
-            target = findAimTarget(cam, center)
-            currentTarget = target
-        else
-            target = currentTarget
-            if target ~= nil then
-                local e = target.e
-                local hum = e.hum
-                if hum == nil or hum.Health <= 0 or hum.Parent == nil or e.elim or enemies[e.model] ~= e then
-                    target = nil
-                    currentTarget = nil
+local function refreshLootOverlay(m, st)
+    pcall(function() st.overlay:PivotTo(m:GetPivot()) end)
+    for part in pairs(st.hidden) do
+        pcall(function()
+            if part.Parent ~= nil and part.Transparency < 1 then part.Transparency = 1 end
+        end)
+    end
+end
+
+local function createLootOverlay(m, c, now)
+    local tmpl = getTemplate(c.weaponId, c.skin, now)
+    if not tmpl then return nil end
+    local ok, ov = pcall(function() return tmpl:Clone() end)
+    if not ok or not ov then
+        lastLootErr = "clone failed: " .. tostring(ov)
+        return nil
+    end
+    ov.Name = OVERLAY_NAME
+    pcall(function() ov.Parent = m end)
+    local hidden = {}
+    local okLoop, errLoop = pcall(function()
+        for _, part in ipairs(m:GetDescendants()) do
+            if part:IsA("BasePart") and not part:IsDescendantOf(ov) then
+                local tr = part.Transparency
+                if tr < 1 then
+                    hidden[part] = tr
+                    part.Transparency = 1
                 end
             end
         end
-    else
-        currentTarget = nil
+        ov:PivotTo(m:GetPivot())
+    end)
+    if not okLoop then
+        lastLootErr = "overlay apply failed: " .. tostring(errLoop)
+        for part, tr in pairs(hidden) do
+            pcall(function() part.Transparency = tr end)
+        end
+        pcall(function() ov:Destroy() end)
+        return nil
+    end
+    return { weaponId = c.weaponId, skin = c.skin, overlay = ov, hidden = hidden, createdAt = now }
+end
+
+local function scanLoot(now)
+    lootTick += 1
+    if not (cfg.lootEnabled and WeaponRig and catalogReady) then
+        if next(activeLoot) ~= nil then clearLoot(false) end
+        lootScanned = 0
+        return
+    end
+    local lootFolder = workspace:FindFirstChild("Loot")
+    if not lootFolder then
+        if next(activeLoot) ~= nil then clearLoot(false) end
+        lootPoolCount = 0
+        lootScanned = 0
+        return
+    end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local camPos = cam.CFrame.Position
+    local children = lootFolder:GetChildren()
+    lootPoolCount = #children
+
+    -- Ground guns are inconsistent: some carry WeaponId, some only ItemId, and fresh
+    -- drops carry nothing but LootUid with the weapon id as the model name.
+    local function resolveLootWeapon(m)
+        local wid = nil
+        pcall(function() wid = m:GetAttribute("WeaponId") end)
+        if type(wid) == "string" and skinsByWeapon[wid] then return wid end
+        local iid = nil
+        pcall(function() iid = m:GetAttribute("ItemId") end)
+        if type(iid) == "string" then
+            if skinsByWeapon[iid] then return iid end
+            local base = iid:match("^([^:%s]+)")
+            if base and skinsByWeapon[base] then return base end
+        end
+        local n = m.Name
+        if type(n) == "string" then
+            if skinsByWeapon[n] then return n end
+            local base = n:match("^([^:%s]+)")
+            if base and skinsByWeapon[base] then return base end
+        end
+        return nil
     end
 
-    -- Aim assist (mouse nudge) follows the aim key; trigger bot fires on its own.
-    local active = cfg.aimEnabled == true and target ~= nil and keyHeld
-    if active and cfg.aimRequireFocus and not focusReady() then active = false end
-    currentTargetActive = active
-
-    if active then
-        refreshAimSettings(now)
-        local dx = target.screenX - center.X
-        local dy = target.screenY - center.Y
-        local sensPx = degPerMousePx(cam, vp)
-        if math.abs(dx) <= AIM_DEADZONE_PX and math.abs(dy) <= AIM_DEADZONE_PX then
-            aimAccX, aimAccY = 0, 0
-        else
-            local halfX = math.max(vp.X * 0.5, 1)
-            local halfY = math.max(vp.Y * 0.5, 1)
-            local tanHalfV = math.tan(math.rad(cam.FieldOfView) * 0.5)
-            local tanHalfH = tanHalfV * (vp.X / math.max(vp.Y, 1))
-            -- screen-pixel error -> angles at the viewport edge -> game mouse pixels
-            local angX = math.deg(math.atan((dx / halfX) * tanHalfH))
-            local angY = math.deg(math.atan((dy / halfY) * tanHalfV))
-            local moveX = angX / math.max(sensPx, 1e-4)
-            local moveY = angY / math.max(sensPx * aimVertMul, 1e-4)
-            if aimInvertY then moveY = -moveY end
-            local sdt = math.min(math.max(dt, 0), 0.05)
-            local alpha = 1 - math.exp(-sdt * 60 * math.clamp(cfg.aimSmooth, 0.01, 1))
-            aimAccX += moveX * alpha
-            aimAccY += moveY * alpha
-            local ix = aimAccX >= 0 and math.floor(aimAccX) or math.ceil(aimAccX)
-            local iy = aimAccY >= 0 and math.floor(aimAccY) or math.ceil(aimAccY)
-            if ix ~= 0 or iy ~= 0 then
-                aimAccX -= ix
-                aimAccY -= iy
-                if type(mousemoverel) == "function" then
-                    pcall(mousemoverel, ix, iy)
+    local candidates = {}
+    for _, m in ipairs(children) do
+        local weaponId = nil
+        if m:IsA("Model") then
+            local okId, res = pcall(resolveLootWeapon, m)
+            if okId then weaponId = res end
+        end
+        if type(weaponId) == "string" and skinsByWeapon[weaponId] then
+            local pivot = nil
+            local okp = pcall(function() pivot = m:GetPivot() end)
+            if okp and pivot then
+                local distM = (pivot.Position - camPos).Magnitude * METERS_PER_STUD
+                if distM <= cfg.lootMaxDist then
+                    local skin = pickLootSkin(m, weaponId)
+                    if skin then
+                        candidates[#candidates + 1] = { model = m, weaponId = weaponId, dist = distM, skin = skin }
+                    end
                 end
             end
         end
-    else
-        aimAccX, aimAccY = 0, 0
+    end
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+    lootScanned = #candidates
+
+    local cap = math.clamp(math.floor(tonumber(cfg.lootMaxActive) or 16), 1, 48)
+    local selected = {}
+    local selectedCount = 0
+    -- Streaming candidates are skipped this tick and fill in on a later scan once their
+    -- AssetRequest lands, so never stop the sweep at the first unready skin.
+    for i = 1, #candidates do
+        local c = candidates[i]
+        if ensureSkinAsset(c.weaponId, c.skin, now) then
+            selected[c.model] = c
+            selectedCount += 1
+            if selectedCount >= cap then break end
+        end
     end
 
-    -- Trigger Bot: dwell inside triggerRadius, optional aim-key gate, cooldown, then
-    -- one native left click. A held press is released after TRIGGER_HOLD_S.
-    if triggerHeld and triggerReleaseAt ~= nil and now >= triggerReleaseAt then
-        if type(mouse1release) == "function" then pcall(mouse1release) end
-        triggerHeld = false
-        triggerReleaseAt = nil
-    end
-    local tFire = cfg.triggerEnabled == true and not menuOpen and target ~= nil
-    if tFire then
-        local tdx, tdy = target.screenX - center.X, target.screenY - center.Y
-        if math.sqrt(tdx * tdx + tdy * tdy) > cfg.triggerRadius then tFire = false end
-    end
-    if tFire and cfg.aimRequireFocus and not focusReady() then tFire = false end
-    if tFire and cfg.triggerOnlyAim and not keyHeld then tFire = false end
-    if tFire then
-        if triggerSince == nil or triggerTarget ~= target.e then
-            triggerSince = now
-            triggerTarget = target.e
+    local toRelease = {}
+    for m, st in pairs(activeLoot) do
+        local c = selected[m]
+        if not c or st.skin ~= c.skin or st.weaponId ~= c.weaponId
+            or not isOverlayAlive(st, m) or m.Parent ~= lootFolder then
+            toRelease[#toRelease + 1] = m
         end
-        local dwell = math.clamp(tonumber(cfg.triggerDelay) or 0, 0, 300) / 1000
-        local userHolding = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
-        if not triggerHeld and not userHolding
-            and (now - triggerSince) >= dwell
-            and (now - triggerLast) >= TRIGGER_COOLDOWN then
-            local fired = false
-            if type(mouse1press) == "function" then
-                pcall(mouse1press)
-                triggerHeld = true
-                triggerReleaseAt = now + TRIGGER_HOLD_S
-                fired = true
-            elseif type(mouse1click) == "function" then
-                pcall(mouse1click)
-                fired = true
-            end
-            if fired then
-                triggerLast = now
-                triggerCount += 1
-            end
-        end
-    else
-        triggerSince = nil
-        triggerTarget = nil
     end
+    for _, m in ipairs(toRelease) do releaseLoot(m) end
 
-    if fovCircle then
-        fovCircle.Position = center
-        fovCircle.Radius = cfg.aimFov
-        fovCircle.Color = C("aimFovRing")
-        fovCircle.Visible = canScan and cfg.aimFovCircle == true
-    end
-
-    if target ~= nil and canScan then
-        local scr = Vector2.new(target.screenX, target.screenY)
-        local col = active and C("aimFovRing") or C("aimLineIdle")
-        if aimLine then
-            aimLine.From = center
-            aimLine.To = scr
-            aimLine.Color = col
-            aimLine.Transparency = active and 0 or 0.35
-            aimLine.Visible = true
+    for m, c in pairs(selected) do
+        local st = activeLoot[m]
+        if st then
+            refreshLootOverlay(m, st)
+        else
+            local nst = createLootOverlay(m, c, now)
+            if nst then activeLoot[m] = nst end
         end
-        if aimPointCircle then
-            aimPointCircle.Position = scr
-            aimPointCircle.Radius = 7
-            aimPointCircle.Color = col
-            aimPointCircle.Visible = true
-        end
-        if aimPointDot then
-            aimPointDot.Position = scr
-            aimPointDot.Color = C("aimDot")
-            aimPointDot.Visible = true
-        end
-    else
-        if aimLine then aimLine.Visible = false end
-        if aimPointCircle then aimPointCircle.Visible = false end
-        if aimPointDot then aimPointDot.Visible = false end
     end
 end
 
+-- ────────────────────────────────────────────────────────── menu UI ──
+local cleanup
 
--- ──────────────────────────────────────────────────────────────── menu (GUI) ──
-local UI_BG, UI_SIDEBAR, UI_ROW, UI_TRACK, UI_ACCENT, UI_TEXT, UI_MUTED, UI_BORDER
-local UI_DARK_TEXT = Color3.fromRGB(6, 16, 11)
-local UI_FONT = Enum.Font.Gotham
-local UI_FONT_MED = Enum.Font.GothamMedium
-local UI_FONT_BOLD = Enum.Font.GothamBold
-
-local function refreshUITheme()
-    UI_BG = C("uiBg")
-    UI_SIDEBAR = C("uiSidebar")
-    UI_ROW = C("uiRow")
-    UI_TRACK = C("uiTrack")
-    UI_ACCENT = C("uiAccent")
-    UI_TEXT = C("uiText")
-    UI_MUTED = C("uiMuted")
-    UI_BORDER = C("uiBorder")
+local SMALL_COUNT = function(t)
+    local n = 0
+    for _ in pairs(t) do n += 1 end
+    return n
 end
-refreshUITheme()
+local countKeys = SMALL_COUNT
 
 local guiParent = nil
 do
@@ -1871,10 +1057,10 @@ do
 end
 
 local root = Instance.new("ScreenGui")
-root.Name = "KobaltOverlay"
+root.Name = "KobaltSkinChangerGui"
 root.ResetOnSpawn = false
 root.IgnoreGuiInset = true
-root.DisplayOrder = 1000
+root.DisplayOrder = 1002
 root.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 root.Enabled = false
 local parentOk = pcall(function() root.Parent = guiParent end)
@@ -1903,14 +1089,41 @@ local function stroke(o, color, thick)
     return s
 end
 
+local UI_BG = Color3.fromRGB(12, 14, 13)
+local UI_SIDEBAR = Color3.fromRGB(9, 11, 10)
+local UI_ROW = Color3.fromRGB(20, 23, 22)
+local UI_BTN = Color3.fromRGB(26, 31, 29)
+local UI_TRACK = Color3.fromRGB(38, 45, 42)
+local UI_ACCENT = Color3.fromRGB(0, 230, 118)
+local UI_TEXT = Color3.fromRGB(236, 241, 238)
+local UI_MUTED = Color3.fromRGB(112, 124, 118)
+local UI_BORDER = Color3.fromRGB(28, 36, 33)
+local UI_SELECTED = Color3.fromRGB(18, 51, 38)
+local UI_DANGER = Color3.fromRGB(214, 92, 92)
+
+local UI_FONT = Enum.Font.Gotham
+local UI_FONT_MED = Enum.Font.GothamMedium
+local UI_FONT_BOLD = Enum.Font.GothamBold
+
 local PANEL_W, PANEL_H = 720, 528
+local TITLE_H = 38
 local SIDEBAR_W = 156
 local PANEL_X, PANEL_Y = 168, 54
 local CONTENT_W = PANEL_W - PANEL_X - 16 -- 536
-local CONTENT_H = PANEL_H - PANEL_Y - 10  -- 464
+local CONTENT_H = PANEL_H - PANEL_Y - 10 -- 464
 
-local initVp = Camera.ViewportSize
-if initVp.X < 100 or initVp.Y < 100 then initVp = Vector2.new(800, 599) end
+-- Skin picker (two-pane list inside the content area)
+local PICKER_COLS = 11          -- rows per page in each pane
+local PICKER_LEFT_W = 200
+local PICKER_RIGHT_X = 212
+local PICKER_RIGHT_W = CONTENT_W - PICKER_RIGHT_X -- 324
+local PICKER_ROW_H = 29
+local PICKER_ROW_STEP = 31
+local PICKER_ROWS_Y = 58
+local PICKER_PAGER_Y = 404
+
+local initVp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+if initVp.X < 100 or initVp.Y < 100 then initVp = Vector2.new(1280, 720) end
 local panelPos = Vector2.new(
     math.clamp(math.floor((initVp.X - PANEL_W) / 2), 0, math.max(initVp.X - PANEL_W, 0)),
     math.clamp(math.floor((initVp.Y - PANEL_H) / 2), 0, math.max(initVp.Y - PANEL_H, 0))
@@ -1924,24 +1137,34 @@ local panel = mk("Frame", {
     BorderSizePixel = 0,
 }, root)
 corner(panel, 10)
-local panelStroke = stroke(panel, UI_BORDER, 1)
+stroke(panel, UI_BORDER, 1)
 
--- title bar
-local titleLabel = mk("TextLabel", {
+mk("TextLabel", {
     BackgroundTransparency = 1,
     Position = UDim2.fromOffset(18, 0),
-    Size = UDim2.fromOffset(320, 44),
+    Size = UDim2.fromOffset(340, TITLE_H),
     Font = UI_FONT_BOLD,
-    TextSize = 20,
+    TextSize = 19,
     TextXAlignment = Enum.TextXAlignment.Left,
     RichText = true,
-    Text = string.format('<font color="%s">KOBALT</font> <font color="%s">HUB</font>', cfg.uiText, cfg.uiAccent),
+    Text = string.format('<font color="%s">KOBALT</font> <font color="%s">SKIN CHANGER</font>', "#ECF1EE", "#00E676"),
+}, panel)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(PANEL_W - 140, 10),
+    Size = UDim2.fromOffset(86, 20),
+    Font = UI_FONT,
+    TextSize = 12,
+    TextColor3 = UI_MUTED,
+    TextXAlignment = Enum.TextXAlignment.Right,
+    Text = "RightShift",
 }, panel)
 
 local closeBtn = mk("TextLabel", {
     BackgroundColor3 = UI_ROW,
     BorderSizePixel = 0,
-    Position = UDim2.fromOffset(PANEL_W - 44, 10),
+    Position = UDim2.fromOffset(PANEL_W - 44, 8),
     Size = UDim2.fromOffset(28, 24),
     Font = UI_FONT_BOLD,
     TextSize = 16,
@@ -1950,51 +1173,37 @@ local closeBtn = mk("TextLabel", {
 }, panel)
 corner(closeBtn, 6)
 
-local keyHint = mk("TextLabel", {
-    BackgroundTransparency = 1,
-    Position = UDim2.fromOffset(PANEL_W - 140, 12),
-    Size = UDim2.fromOffset(88, 20),
-    Font = UI_FONT,
-    TextSize = 12,
-    TextColor3 = UI_MUTED,
-    TextXAlignment = Enum.TextXAlignment.Right,
-    Text = "RightCtrl",
-}, panel)
-
--- sidebar
 local sidebar = mk("Frame", {
     BackgroundColor3 = UI_SIDEBAR,
     BorderSizePixel = 0,
-    Position = UDim2.fromOffset(0, 44),
-    Size = UDim2.fromOffset(SIDEBAR_W, PANEL_H - 44),
+    Position = UDim2.fromOffset(0, TITLE_H),
+    Size = UDim2.fromOffset(SIDEBAR_W, PANEL_H - TITLE_H),
 }, panel)
 corner(sidebar, 10)
 
 local TABS = {
-    { id = "Visuals", label = "Visuals" },
-    { id = "Items", label = "Items" },
-    { id = "Vehicles", label = "Vehicles" },
-    { id = "Aim", label = "Aim" },
-    { id = "Colors", label = "Colors" },
+    { id = "Skin Changer", label = "Skin Changer" },
+    { id = "Ground Loot", label = "Ground Loot" },
     { id = "Config", label = "Config" },
 }
-local activeTab = "Visuals"
+local activeTab = "Skin Changer"
 local sidebarTabs = {}
-local pages = {}
 local regions = {}
-local updaters = {}
-
-local function updateSidebar()
-    for _, t in ipairs(sidebarTabs) do
-        local on = t.id == activeTab
-        t.frame.BackgroundColor3 = on and UI_ROW or UI_SIDEBAR
-        t.label.TextColor3 = on and UI_TEXT or UI_MUTED
-        t.bar.Visible = on
-    end
-end
+local sliderDrag = nil
+local dragging = nil
+local uiWeaponId = nil
+local uiWeaponIdx = 1
+local pickerOpen = false
+local pickerFocus = "weapon"
+local uiPickerPageW = 1
+local uiPickerPageS = 1
+local menuOpen = false
+local infoLabel = nil
+local lootStatusLabel = nil
+local configStatusLabel = nil
 
 for i, t in ipairs(TABS) do
-    local y = 12 + (i - 1) * 40
+    local y = 10 + (i - 1) * 40
     local frame = mk("Frame", {
         BackgroundColor3 = UI_SIDEBAR,
         BorderSizePixel = 0,
@@ -2010,7 +1219,7 @@ for i, t in ipairs(TABS) do
         Visible = false,
     }, frame)
     corner(bar, 2)
-    local label = mk("TextLabel", {
+    local lbl = mk("TextLabel", {
         BackgroundTransparency = 1,
         Position = UDim2.fromOffset(14, 0),
         Size = UDim2.new(1, -14, 1, 0),
@@ -2020,691 +1229,110 @@ for i, t in ipairs(TABS) do
         TextXAlignment = Enum.TextXAlignment.Left,
         Text = t.label,
     }, frame)
-    table.insert(sidebarTabs, { id = t.id, frame = frame, label = label, bar = bar, y = y, h = 34 })
+    sidebarTabs[#sidebarTabs + 1] = { id = t.id, frame = frame, label = lbl, bar = bar, y = y, h = 34 }
 end
 
--- content host
 local content = mk("Frame", {
     BackgroundTransparency = 1,
     Position = UDim2.fromOffset(PANEL_X, PANEL_Y),
     Size = UDim2.fromOffset(CONTENT_W, CONTENT_H),
 }, panel)
 
-local function setTab(id)
-    activeTab = id
-    for pid, pg in pairs(pages) do
-        pg.Visible = (pid == id)
-    end
-    updateSidebar()
-end
-
--- row builders -------------------------------------------------------------
-local ROW_H = 36
-local ROW_STEP = 40
-
-local function makeRow(page, rx, ry, rw)
-    local row = mk("Frame", {
-        BackgroundColor3 = UI_ROW,
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(rx, ry),
-        Size = UDim2.fromOffset(rw, ROW_H),
-    }, page)
-    corner(row, 6)
-    return row
-end
-
-local function addToggle(page, tab, key, label, rx, ry, rw)
-    local row = makeRow(page, rx, ry, rw)
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(12, 0),
-        Size = UDim2.new(1, -66, 1, 0),
-        Font = UI_FONT_MED,
-        TextSize = 13,
-        TextColor3 = UI_TEXT,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextTruncate = Enum.TextTruncate.AtEnd,
-        Text = label,
-    }, row)
-    local pill = mk("Frame", {
-        BackgroundColor3 = UI_TRACK,
-        BorderSizePixel = 0,
-        Position = UDim2.new(1, -50, 0.5, -10),
-        Size = UDim2.fromOffset(38, 20),
-    }, row)
-    corner(pill, 10)
-    local knob = mk("Frame", {
-        BackgroundColor3 = UI_TEXT,
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(3, 3),
-        Size = UDim2.fromOffset(14, 14),
-    }, pill)
-    corner(knob, 7)
-    local function refresh()
-        local on = cfg[key] == true
-        pill.BackgroundColor3 = on and UI_ACCENT or UI_TRACK
-        knob.Position = UDim2.fromOffset(on and 21 or 3, 3)
-        knob.BackgroundColor3 = on and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(200, 208, 204)
-    end
-    refresh()
-    updaters[key] = refresh
-    table.insert(regions, { tab = tab, x = rx, y = ry, w = rw, h = ROW_H, kind = "toggle", key = key })
-end
-
-local function addSlider(page, tab, key, label, min, max, step, fmt, rx, ry, rw)
-    local row = makeRow(page, rx, ry, rw)
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(12, 3),
-        Size = UDim2.new(1, -80, 0, 16),
-        Font = UI_FONT_MED,
-        TextSize = 12,
-        TextColor3 = UI_TEXT,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        Text = label,
-    }, row)
-    local valueLabel = mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.new(1, -72, 0, 3),
-        Size = UDim2.fromOffset(60, 16),
-        Font = UI_FONT_BOLD,
-        TextSize = 12,
-        TextColor3 = UI_ACCENT,
-        TextXAlignment = Enum.TextXAlignment.Right,
-        Text = "",
-    }, row)
-    local trackW = rw - 24
-    local track = mk("Frame", {
-        BackgroundColor3 = UI_TRACK,
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(12, 25),
-        Size = UDim2.fromOffset(trackW, 4),
-    }, row)
-    corner(track, 2)
-    local fill = mk("Frame", {
-        BackgroundColor3 = UI_ACCENT,
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(0, 0),
-        Size = UDim2.fromOffset(0, 4),
-    }, track)
-    corner(fill, 2)
-    local knob = mk("Frame", {
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(0, 0),
-        Size = UDim2.fromOffset(10, 10),
-        ZIndex = 2,
-    }, track)
-    corner(knob, 5)
-    local function refresh()
-        local v = tonumber(cfg[key]) or min
-        local pct = math.clamp((v - min) / (max - min), 0, 1)
-        local px = math.floor(trackW * pct)
-        fill.Size = UDim2.fromOffset(px, 4)
-        knob.Position = UDim2.fromOffset(px - 5, -3)
-        valueLabel.Text = fmt(v)
-    end
-    refresh()
-    updaters[key] = refresh
-    table.insert(regions, {
-        tab = tab, x = rx, y = ry, w = rw, h = ROW_H, kind = "slider", key = key,
-        min = min, max = max, step = step, trackX = 12, trackW = trackW,
-    })
-end
-
-local function addSelector(page, tab, key, label, options, rx, ry, rw)
-    local row = makeRow(page, rx, ry, rw)
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(12, 0),
-        Size = UDim2.fromOffset(84, ROW_H),
-        Font = UI_FONT_MED,
-        TextSize = 12,
-        TextColor3 = UI_TEXT,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        Text = label,
-    }, row)
-    local n = #options
-    local segW = math.min(60, math.floor((rw - 12 - 84 - 8) / n))
-    local totalW = segW * n
-    local sx = rw - 8 - totalW
-    local segs = {}
-    for i, opt in ipairs(options) do
-        local seg = mk("Frame", {
-            BackgroundColor3 = UI_TRACK,
-            BorderSizePixel = 0,
-            Position = UDim2.fromOffset(sx + (i - 1) * segW, 9),
-            Size = UDim2.fromOffset(segW - 2, 18),
-        }, row)
-        corner(seg, 4)
-        local lbl = mk("TextLabel", {
-            BackgroundTransparency = 1,
-            Size = UDim2.fromScale(1, 1),
-            Font = UI_FONT_MED,
-            TextSize = 11,
-            TextColor3 = UI_MUTED,
-            Text = opt,
-        }, seg)
-        segs[i] = { seg = seg, lbl = lbl, opt = opt }
-        table.insert(regions, {
-            tab = tab, x = rx + sx + (i - 1) * segW, y = ry + 9, w = segW - 2, h = 18,
-            kind = "select", key = key, value = opt,
-        })
-    end
-    local function refresh()
-        local cur = cfg[key]
-        for _, s in ipairs(segs) do
-            local on = s.opt == cur
-            s.seg.BackgroundColor3 = on and UI_ACCENT or UI_TRACK
-            s.lbl.TextColor3 = on and UI_DARK_TEXT or UI_MUTED
-        end
-    end
-    refresh()
-    updaters[key] = refresh
-end
-
--- Click-to-cycle row: the whole row is a hit target that advances cfg[key] to the
--- next option. Used where a segmented selector would not fit (Target Part, Priority).
-local function addCycle(page, tab, key, label, options, rx, ry, rw)
-    local row = makeRow(page, rx, ry, rw)
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(12, 0),
-        Size = UDim2.fromOffset(rw - 160, ROW_H),
-        Font = UI_FONT_MED,
-        TextSize = 12,
-        TextColor3 = UI_TEXT,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextTruncate = Enum.TextTruncate.AtEnd,
-        Text = label,
-    }, row)
-    local pill = mk("Frame", {
-        BackgroundColor3 = UI_TRACK,
-        BorderSizePixel = 0,
-        Position = UDim2.new(1, -148, 0.5, -10),
-        Size = UDim2.fromOffset(140, 20),
-    }, row)
-    corner(pill, 5)
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(6, 0),
-        Size = UDim2.fromOffset(12, 20),
-        Font = UI_FONT_BOLD,
-        TextSize = 12,
-        TextColor3 = UI_MUTED,
-        Text = "<",
-    }, pill)
-    local valueLabel = mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(18, 0),
-        Size = UDim2.fromOffset(104, 20),
-        Font = UI_FONT_MED,
-        TextSize = 12,
-        TextColor3 = UI_ACCENT,
-        TextTruncate = Enum.TextTruncate.AtEnd,
-        Text = "",
-    }, pill)
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(122, 0),
-        Size = UDim2.fromOffset(12, 20),
-        Font = UI_FONT_BOLD,
-        TextSize = 12,
-        TextColor3 = UI_MUTED,
-        Text = ">",
-    }, pill)
-    local function refresh()
-        local cur = cfg[key]
-        local shown = options[1]
-        for _, o in ipairs(options) do
-            if o == cur then shown = o break end
-        end
-        valueLabel.Text = tostring(shown)
-    end
-    refresh()
-    updaters[key] = refresh
-    table.insert(regions, {
-        tab = tab, x = rx, y = ry, w = rw, h = ROW_H, kind = "cycle", key = key, values = options,
-    })
-end
-
-local function addButton(page, tab, label, rx, ry, rw, rh, primary, onClick)
-    local btn = mk("Frame", {
-        BackgroundColor3 = primary and UI_ACCENT or UI_ROW,
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(rx, ry),
-        Size = UDim2.fromOffset(rw, rh),
-    }, page)
-    corner(btn, 6)
-    if not primary then stroke(btn, UI_BORDER, 1) end
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Size = UDim2.fromScale(1, 1),
-        Font = UI_FONT_BOLD,
-        TextSize = 13,
-        TextColor3 = primary and UI_DARK_TEXT or UI_TEXT,
-        Text = label,
-    }, btn)
-    table.insert(regions, { tab = tab, x = rx, y = ry, w = rw, h = rh, kind = "button", fn = onClick })
-end
-
-local function addLabel(page, text, rx, ry, rw, rh, color, size)
-    return mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(rx, ry),
-        Size = UDim2.fromOffset(rw, rh),
-        Font = UI_FONT,
-        TextSize = size or 12,
-        TextColor3 = color or UI_MUTED,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        TextWrapped = true,
-        RichText = true,
-        Text = text,
-    }, page)
-end
-
--- page assembly ------------------------------------------------------------
--- Visuals: ESP + Chams in two 256 px columns (colX 0 / 268, rows of 40 px, 11 rows
--- max in the 464 px content area). Cham controls live here, not on their own tab.
-local COL_X2 = { 0, 268 }
-local COL_W2 = 256
-
-local function ROW_Y2(i)
-    return (i - 1) * ROW_STEP
-end
-
-local function buildVisuals(page)
-    local cx1, cx2, cw = COL_X2[1], COL_X2[2], COL_W2
-    -- column 1: ESP Master + enemy ESP elements + max distance
-    addToggle(page, "Visuals", "espEnabled", "ESP Master", cx1, ROW_Y2(1), cw)
-    addToggle(page, "Visuals", "espBoxes", "Boxes", cx1, ROW_Y2(2), cw)
-    addToggle(page, "Visuals", "espHealth", "Health Bars", cx1, ROW_Y2(3), cw)
-    addToggle(page, "Visuals", "espSkeleton", "Skeleton", cx1, ROW_Y2(4), cw)
-    addToggle(page, "Visuals", "espNames", "Names", cx1, ROW_Y2(5), cw)
-    addToggle(page, "Visuals", "espDistance", "Distance", cx1, ROW_Y2(6), cw)
-    addToggle(page, "Visuals", "espTracers", "Tracers", cx1, ROW_Y2(7), cw)
-    addSlider(page, "Visuals", "espMaxDist", "Max Distance (m)", 50, 1000, 10, function(v)
-        return string.format("%dm", math.floor(v + 0.5))
-    end, cx1, ROW_Y2(8), cw)
-    -- column 2: remaining ESP toggles + Chams block
-    addToggle(page, "Visuals", "espHeadDot", "Head Dot", cx2, ROW_Y2(1), cw)
-    addToggle(page, "Visuals", "espVisCheck", "Visibility Check", cx2, ROW_Y2(2), cw)
-    addToggle(page, "Visuals", "espTeamCheck", "Team Check", cx2, ROW_Y2(3), cw)
-    addToggle(page, "Visuals", "chamEnabled", "Chams", cx2, ROW_Y2(4), cw)
-    addToggle(page, "Visuals", "chamThroughWalls", "Through Walls", cx2, ROW_Y2(5), cw)
-    addSlider(page, "Visuals", "chamTransparency", "Cham Transparency", 0.1, 0.9, 0.05, function(v)
-        return string.format("%.2f", v)
-    end, cx2, ROW_Y2(6), cw)
-    -- footnote: one info block under both columns (col 1 ends at 316, col 2 at 236)
-    local exposedHex = cfg.espExposed
-    local occludedHex = cfg.espOccluded
-    addLabel(page,
-        "<font color=\"" .. exposedHex .. "\">Exposed</font> = clear line of sight, "
-        .. "<font color=\"" .. occludedHex .. "\">occluded</font> = blocked by cover.\n"
-        .. "Chams fills each enemy body part (head, torso, arms, legs) with a\n"
-        .. "translucent quad drawn under the ESP strokes and shows through walls.\n"
-        .. "Cham Exposed / Cham Occluded colours are on the Colors tab. Chams runs\n"
-        .. "with ESP Master off and shares Team Check + Max Distance (m).",
-        0, 330, CONTENT_W, 126, UI_MUTED, 12)
-end
-
-local function buildItems(page)
-    local rows = {
-        { "toggle", "itemEsp", "Item ESP" },
-        { "toggle", "itemCatWeapons", "Weapons" },
-        { "toggle", "itemCatAmmo", "Ammo" },
-        { "toggle", "itemCatAttach", "Attachments" },
-        { "toggle", "itemCatArmor", "Armor & Backpacks" },
-        { "toggle", "itemCatMedical", "Medical" },
-        { "toggle", "itemCatThrow", "Throwables" },
-        { "toggle", "itemCatOther", "Other" },
-    }
-    for i, r in ipairs(rows) do
-        addToggle(page, "Items", r[2], r[3], 0, (i - 1) * ROW_STEP, CONTENT_W)
-    end
-    addSlider(page, "Items", "itemMaxDist", "Max Distance (m)", 10, 300, 5, function(v)
-        return string.format("%dm", math.floor(v + 0.5))
-    end, 0, #rows * ROW_STEP, CONTENT_W)
-end
-
-local function buildVehicles(page)
-    local rows = {
-        { "toggle", "vehEsp", "Vehicle ESP (amber = occupied, green = empty, red = destroyed)" },
-        { "toggle", "vehDriver", "Show Driver" },
-        { "toggle", "vehHealth", "Health Bars" },
-    }
-    for i, r in ipairs(rows) do
-        addToggle(page, "Vehicles", r[2], r[3], 0, (i - 1) * ROW_STEP, CONTENT_W)
-    end
-    addSlider(page, "Vehicles", "vehMaxDist", "Max Distance (m)", 50, 1000, 10, function(v)
-        return string.format("%dm", math.floor(v + 0.5))
-    end, 0, #rows * ROW_STEP, CONTENT_W)
-end
-
--- Aim: two 256 px columns, 11 rows each (last row ends at y = 436 < 464).
-local function buildAim(page)
-    local cx1, cx2, cw = COL_X2[1], COL_X2[2], COL_W2
-    local y = ROW_Y2
-    -- column 1: aim assist core, target selection, ballistics
-    addToggle(page, "Aim", "aimEnabled", "Aim Assist", cx1, y(1), cw)
-    addSelector(page, "Aim", "aimKeyMode", "Aim Key", SELECTOR.aimKeyMode, cx1, y(2), cw)
-    addSlider(page, "Aim", "aimSmooth", "Smoothness", 0.05, 1.0, 0.01, function(v)
-        return string.format("%.2f", v)
-    end, cx1, y(3), cw)
-    addSlider(page, "Aim", "aimFov", "FOV Radius", 20, 400, 5, function(v)
-        return string.format("%dpx", math.floor(v + 0.5))
-    end, cx1, y(4), cw)
-    addSlider(page, "Aim", "aimMaxDist", "Max Distance", 50, 1000, 10, function(v)
-        return string.format("%dm", math.floor(v + 0.5))
-    end, cx1, y(5), cw)
-    addCycle(page, "Aim", "aimPart", "Target Part", SELECTOR.aimPart, cx1, y(6), cw)
-    addCycle(page, "Aim", "aimPriority", "Priority", SELECTOR.aimPriority, cx1, y(7), cw)
-    addToggle(page, "Aim", "aimSticky", "Sticky Target", cx1, y(8), cw)
-    addToggle(page, "Aim", "aimPrediction", "Prediction", cx1, y(9), cw)
-    addSlider(page, "Aim", "aimBulletSpeed", "Bullet Speed (m/s)", 300, 1000, 10, function(v)
-        return string.format("%d", math.floor(v + 0.5))
-    end, cx1, y(10), cw)
-    addToggle(page, "Aim", "aimDrop", "Bullet Drop Helper", cx1, y(11), cw)
-
-    -- column 2: drop tuning, checks, FOV circle, Trigger Bot block
-    addSlider(page, "Aim", "aimDropMult", "Drop Multiplier", 0.5, 3.0, 0.1, function(v)
-        return string.format("%.1f", v)
-    end, cx2, y(1), cw)
-    addToggle(page, "Aim", "aimWallCheck", "Wall Check", cx2, y(2), cw)
-    addToggle(page, "Aim", "aimTeamCheck", "Team Check", cx2, y(3), cw)
-    addToggle(page, "Aim", "aimThirdPerson", "3rd Person Mode", cx2, y(4), cw)
-    addToggle(page, "Aim", "aimIgnoreForceField", "Ignore ForceField", cx2, y(5), cw)
-    addToggle(page, "Aim", "aimRequireFocus", "Require Focus", cx2, y(6), cw)
-    addToggle(page, "Aim", "aimFovCircle", "FOV Circle", cx2, y(7), cw)
-    addToggle(page, "Aim", "triggerEnabled", "Trigger Bot", cx2, y(8), cw)
-    addToggle(page, "Aim", "triggerOnlyAim", "Only With Aim Key", cx2, y(9), cw)
-    addSlider(page, "Aim", "triggerRadius", "Trigger Radius", 1, 30, 1, function(v)
-        return string.format("%dpx", math.floor(v + 0.5))
-    end, cx2, y(10), cw)
-    addSlider(page, "Aim", "triggerDelay", "Trigger Delay", 0, 300, 10, function(v)
-        return string.format("%dms", math.floor(v + 0.5))
-    end, cx2, y(11), cw)
-end
-
--- colors page ----------------------------------------------------------------
-local selectedColorKey = "espExposed"
-local editorRefs = nil
-local themeDirty = false
-
-local function colorLabel(key)
-    for _, def in ipairs(COLOR_DEFS) do
-        if def.key == key then return def.label end
-    end
-    return key
-end
-
-local function rgbOf(key)
-    local c = parseHex(cfg[key]) or parseHex(COLOR_DEFAULTS[key]) or Color3.fromRGB(255, 255, 255)
-    return math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5), c
-end
-
-local function buildColors(page)
-    editorRefs = nil
-    if not COLOR_DEFAULTS[selectedColorKey] then selectedColorKey = "espExposed" end
-    local key = selectedColorKey
-    local r, g, b, base = rgbOf(key)
-    local vals = { R = r, G = g, B = b }
-
-    -- editor card
-    local card = mk("Frame", {
-        BackgroundColor3 = UI_ROW,
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(0, 0),
-        Size = UDim2.fromOffset(CONTENT_W, 104),
-    }, page)
-    corner(card, 6)
-    stroke(card, UI_BORDER, 1)
-    local swatch = mk("Frame", {
-        BackgroundColor3 = base,
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(12, 14),
-        Size = UDim2.fromOffset(64, 64),
-    }, card)
-    corner(swatch, 8)
-    stroke(swatch, UI_BORDER, 1)
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(88, 8),
-        Size = UDim2.fromOffset(300, 18),
-        Font = UI_FONT_BOLD,
-        TextSize = 14,
-        TextColor3 = UI_TEXT,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        Text = colorLabel(key),
-    }, card)
-    local hexLabel = mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(88, 27),
-        Size = UDim2.fromOffset(120, 16),
-        Font = UI_FONT_MED,
-        TextSize = 13,
-        TextColor3 = UI_ACCENT,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        Text = string.format("#%02X%02X%02X", r, g, b),
-    }, card)
-    mk("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(210, 27),
-        Size = UDim2.fromOffset(300, 16),
-        Font = UI_FONT,
-        TextSize = 11,
-        TextColor3 = UI_MUTED,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        Text = "Pick a swatch below, drag R / G / B to edit.",
-    }, card)
-    editorRefs = { swatch = swatch, hex = hexLabel }
-
-    local chNames = { "R", "G", "B" }
-    local colW = 132
-    for i, ch in ipairs(chNames) do
-        local cx = 88 + (i - 1) * 146
-        local lbl = mk("TextLabel", {
-            BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(cx, 48),
-            Size = UDim2.fromOffset(colW, 16),
-            Font = UI_FONT_MED,
-            TextSize = 12,
-            TextColor3 = UI_TEXT,
-            TextXAlignment = Enum.TextXAlignment.Left,
-            Text = ch .. "  " .. tostring(vals[ch]),
-        }, card)
-        local track = mk("Frame", {
-            BackgroundColor3 = UI_TRACK,
-            BorderSizePixel = 0,
-            Position = UDim2.fromOffset(cx, 72),
-            Size = UDim2.fromOffset(colW, 4),
-        }, card)
-        corner(track, 2)
-        local fill = mk("Frame", {
-            BackgroundColor3 = UI_ACCENT,
-            BorderSizePixel = 0,
-            Position = UDim2.fromOffset(0, 0),
-            Size = UDim2.fromOffset(0, 4),
-        }, track)
-        corner(fill, 2)
-        local knob = mk("Frame", {
-            BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-            BorderSizePixel = 0,
-            Position = UDim2.fromOffset(0, -3),
-            Size = UDim2.fromOffset(10, 10),
-            ZIndex = 2,
-        }, track)
-        corner(knob, 5)
-        local function refresh()
-            local rr, gg, bb = rgbOf(key)
-            local v = ch == "R" and rr or (ch == "G" and gg or bb)
-            local px = math.floor(colW * (v / 255))
-            fill.Size = UDim2.fromOffset(px, 4)
-            knob.Position = UDim2.fromOffset(px - 5, -3)
-            lbl.Text = ch .. "  " .. tostring(v)
-            if editorRefs then
-                editorRefs.hex.Text = cfg[key]
-                editorRefs.swatch.BackgroundColor3 = C(key)
-            end
-        end
-        refresh()
-        updaters["ch:" .. ch] = refresh
-        table.insert(regions, {
-            tab = "Colors", x = cx, y = 60, w = colW, h = 22, kind = "channel",
-            key = key, ch = ch, min = 0, max = 255, step = 1,
-            trackX = cx, trackW = colW,
-        })
-    end
-
-    -- swatch grid: 2 columns, 22 px rows (29 colours -> 15 rows, ends at y = 440)
-    local cellW, cellH, stepY = 264, 20, 22
-    local gridY = 112
-    for i, def in ipairs(COLOR_DEFS) do
-        local gx = ((i - 1) % 2) * (cellW + 8)
-        local gy = gridY + math.floor((i - 1) / 2) * stepY
-        local row = mk("Frame", {
-            BackgroundColor3 = UI_ROW,
-            BorderSizePixel = 0,
-            Position = UDim2.fromOffset(gx, gy),
-            Size = UDim2.fromOffset(cellW, cellH),
-        }, page)
-        corner(row, 6)
-        if def.key == key then stroke(row, UI_ACCENT, 1) end
-        local sw = mk("Frame", {
-            BackgroundColor3 = C(def.key),
-            BorderSizePixel = 0,
-            Position = UDim2.fromOffset(6, 3),
-            Size = UDim2.fromOffset(14, 14),
-        }, row)
-        corner(sw, 3)
-        mk("TextLabel", {
-            BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(26, 0),
-            Size = UDim2.fromOffset(150, cellH),
-            Font = UI_FONT_MED,
-            TextSize = 11,
-            TextColor3 = (def.key == key) and UI_TEXT or UI_MUTED,
-            TextXAlignment = Enum.TextXAlignment.Left,
-            TextTruncate = Enum.TextTruncate.AtEnd,
-            Text = def.label,
-        }, row)
-        mk("TextLabel", {
-            BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(176, 0),
-            Size = UDim2.fromOffset(cellW - 182, cellH),
-            Font = UI_FONT,
-            TextSize = 10,
-            TextColor3 = UI_MUTED,
-            TextXAlignment = Enum.TextXAlignment.Right,
-            Text = cfg[def.key],
-        }, row)
-        table.insert(regions, {
-            tab = "Colors", x = gx, y = gy, w = cellW, h = cellH,
-            kind = "colorSelect", key = def.key,
-        })
-    end
-end
-
-local lastStatus = nil
-local rebuildUI
-local setMenu
-
-local function buildConfig(page)
-    local statusLabel = addLabel(page, "", 0, 144, CONTENT_W, 24, UI_ACCENT, 13)
-    statusLabel.Text = lastStatus or ("Config file: " .. CONFIG_FILE)
-
-    addButton(page, "Config", "Save Config", 0, 0, 256, 38, true, function()
-        local ok, err = saveConfig()
-        lastStatus = ok and ("Saved -> " .. CONFIG_FILE) or ("Save failed: " .. tostring(err))
-        statusLabel.Text = lastStatus
-        statusLabel.TextColor3 = ok and UI_ACCENT or C("espOccluded")
-    end)
-    addButton(page, "Config", "Load Config", 0, 48, 256, 38, false, function()
-        local ok = loadConfig()
-        lastStatus = ok and ("Loaded <- " .. CONFIG_FILE) or "Load failed: no valid config file"
-        applyTheme()
-    end)
-    addButton(page, "Config", "Reset Defaults", 0, 96, 256, 38, false, function()
-        applyConfig(nil)
-        lastStatus = "Defaults restored"
-        applyTheme()
-    end)
-
-    addLabel(page,
-        "<font color=\"" .. cfg.uiText .. "\">Keybinds</font>\n"
-        .. "RightCtrl  -  open / close this menu\n"
-        .. "RMB  -  aim key when Aim Key is Hold RMB / Toggle RMB\n"
-        .. "Colors tab  -  click a swatch, drag R / G / B, live overlay updates\n"
-        .. "Visuals tab  -  ESP + Chams (through-walls toggle, transparency)\n"
-        .. "Aim tab  -  Target Part / Priority cycle on click, Sticky Target, Trigger Bot\n\n"
-        .. "<font color=\"" .. cfg.uiText .. "\">How it works</font>\n"
-        .. "Read-only overlay (Drawing + ScreenGui). Aim assist only nudges the native mouse\n"
-        .. "and Trigger Bot fires native mouse1; no remotes are fired, nothing is written.\n"
-        .. "ESP visibility: exposed / occluded use their own palette colours.\n"
-        .. "Config (including every colour) is stored as JSON in (" .. CONFIG_FILE .. ").",
-        0, 180, CONTENT_W, 240, UI_MUTED, 12)
-end
-
-rebuildUI = function()
-    table.clear(regions)
-    table.clear(updaters)
-    for _, pg in pairs(pages) do pg:Destroy() end
-    table.clear(pages)
-    for _, t in ipairs(TABS) do
-        local page = mk("Frame", {
-            BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(0, 0),
-            Size = UDim2.fromOffset(CONTENT_W, CONTENT_H),
-            Visible = false,
-        }, content)
-        pages[t.id] = page
-        if t.id == "Visuals" then buildVisuals(page)
-        elseif t.id == "Items" then buildItems(page)
-        elseif t.id == "Vehicles" then buildVehicles(page)
-        elseif t.id == "Aim" then buildAim(page)
-        elseif t.id == "Colors" then buildColors(page)
-        elseif t.id == "Config" then buildConfig(page)
-        end
-    end
-    setTab(activeTab)
-end
-
--- Re-reads cfg colours into the UI locals, repaints the static frame, then
--- rebuilds the tab pages so every control picks up the new palette.
-function applyTheme()
-    refreshUITheme()
-    panel.BackgroundColor3 = UI_BG
-    if panelStroke then panelStroke.Color = UI_BORDER end
-    titleLabel.Text = string.format('<font color="%s">KOBALT</font> <font color="%s">HUB</font>', cfg.uiText, cfg.uiAccent)
-    closeBtn.BackgroundColor3 = UI_ROW
-    closeBtn.TextColor3 = UI_MUTED
-    keyHint.TextColor3 = UI_MUTED
-    sidebar.BackgroundColor3 = UI_SIDEBAR
-    updateSidebar()
-    rebuildUI()
-    themeDirty = false
-end
-
--- cursor frame + input -------------------------------------------------------
 local cursorFrame = mk("Frame", {
     Name = "Cursor",
     BackgroundColor3 = Color3.fromRGB(255, 255, 255),
     BorderSizePixel = 0,
     Position = UDim2.fromOffset(-50, -50),
     Size = UDim2.fromOffset(10, 10),
-    ZIndex = 50,
+    ZIndex = 100,
     Visible = false,
 }, root)
 corner(cursorFrame, 5)
 stroke(cursorFrame, Color3.fromRGB(0, 0, 0), 1)
 
-local dragging = nil
-local sliderDrag = nil
-local channelDrag = nil
+local function updateSidebar()
+    for _, t in ipairs(sidebarTabs) do
+        local on = t.id == activeTab
+        t.frame.BackgroundColor3 = on and UI_ROW or UI_SIDEBAR
+        t.label.TextColor3 = on and UI_TEXT or UI_MUTED
+        t.bar.Visible = on
+    end
+end
 
-local function cursorPos()
-    return UIS:GetMouseLocation()
+local function addLabel(parent, x, y, w, h, text, color, size, font, align, wrapped)
+    local lbl = mk("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(x, y),
+        Size = UDim2.fromOffset(w, h),
+        Font = font or UI_FONT,
+        TextSize = size or 13,
+        TextColor3 = color or UI_TEXT,
+        Text = text or "",
+        TextXAlignment = align or Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        TextWrapped = wrapped == true,
+    }, parent)
+    return lbl
+end
+
+local function addRegion(kind, x, y, w, h, data)
+    local r = data or {}
+    r.kind = kind
+    r.x = x
+    r.y = y
+    r.w = w
+    r.h = h
+    if not r.id then r.id = kind end
+    regions[#regions + 1] = r
+    return r
+end
+
+local function makeRow(y, h)
+    local row = mk("Frame", {
+        BackgroundColor3 = UI_ROW,
+        BorderSizePixel = 0,
+        Position = UDim2.fromOffset(0, y),
+        Size = UDim2.fromOffset(CONTENT_W, h or 36),
+    }, content)
+    corner(row, 6)
+    return row
+end
+
+local function addToggle(y, key, title)
+    local row = makeRow(y, 36)
+    addLabel(row, 12, 0, CONTENT_W - 72, 36, title, UI_TEXT, 13, UI_FONT_MED)
+    local on = cfg[key] == true
+    local pill = mk("Frame", {
+        BackgroundColor3 = on and UI_ACCENT or UI_TRACK,
+        BorderSizePixel = 0,
+        Position = UDim2.new(1, -50, 0.5, -10),
+        Size = UDim2.fromOffset(38, 20),
+    }, row)
+    corner(pill, 10)
+    local knob = mk("Frame", {
+        BackgroundColor3 = on and UI_SIDEBAR or UI_TEXT,
+        BorderSizePixel = 0,
+        Position = UDim2.fromOffset(on and 21 or 3, 3),
+        Size = UDim2.fromOffset(14, 14),
+    }, pill)
+    corner(knob, 7)
+    addRegion("toggle", 0, y, CONTENT_W, 36, { id = "toggle:" .. key, key = key })
+end
+
+local function updateSliderVisual(reg, value)
+    local pct = 0
+    if reg.max > reg.min then
+        pct = math.clamp((value - reg.min) / (reg.max - reg.min), 0, 1)
+    end
+    if reg.fill and reg.fill.Parent then
+        reg.fill.Size = UDim2.fromOffset(math.max(1, math.floor(reg.trackW * pct + 0.5)), 6)
+    end
+    if reg.knob and reg.knob.Parent then
+        reg.knob.Position = UDim2.fromOffset(math.floor(reg.trackX + reg.trackW * pct - 6 + 0.5), 12)
+    end
+    if reg.label and reg.label.Parent then
+        reg.label.Text = reg.fmt(value)
+    end
 end
 
 local function applySlider(reg, absX)
@@ -2713,118 +1341,639 @@ local function applySlider(reg, absX)
     local raw = reg.min + (reg.max - reg.min) * pct
     local v = math.floor(raw / reg.step + 0.5) * reg.step
     v = math.clamp(v, reg.min, reg.max)
-    v = tonumber(string.format("%.4f", v))
+    v = math.floor(v + 0.5)
     if cfg[reg.key] ~= v then
         cfg[reg.key] = v
-        local up = updaters[reg.key]
-        if up then up() end
+        markCfgDirty()
+        lootDirty = true
+        nextLootAt = 0
+        if reg.onChange then reg.onChange(v) end
     end
+    updateSliderVisual(reg, v)
 end
 
--- Channel slider for the Colors tab: writes an #RRGGBB string into cfg[key].
-local function applyChannel(reg, absX)
-    local rel = absX - (panelPos.X + PANEL_X) - reg.trackX
-    local pct = math.clamp(rel / reg.trackW, 0, 1)
-    local val = math.floor(pct * 255 + 0.5)
-    local key = reg.key
-    local r, g, b = rgbOf(key)
-    if reg.ch == "R" then r = val elseif reg.ch == "G" then g = val else b = val end
-    local hex = rgbToHex(r, g, b)
-    if cfg[key] ~= hex then
-        cfg[key] = hex
-        themeDirty = true
-    end
-    local up = updaters["ch:" .. reg.ch]
-    if up then up() end
+local function addSlider(y, key, title, min, max, step, fmt)
+    local row = makeRow(y, 36)
+    addLabel(row, 12, 0, 140, 36, title, UI_TEXT, 13, UI_FONT_MED)
+    local trackX, trackW = 160, 292
+    local value = cfg[key] or min
+    local pct = math.clamp((value - min) / (max - min), 0, 1)
+    local track = mk("Frame", {
+        BackgroundColor3 = UI_TRACK, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(trackX, 15), Size = UDim2.fromOffset(trackW, 6),
+    }, row)
+    corner(track, 3)
+    local fill = mk("Frame", {
+        BackgroundColor3 = UI_ACCENT, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(trackX, 15),
+        Size = UDim2.fromOffset(math.max(1, math.floor(trackW * pct + 0.5)), 6),
+    }, row)
+    corner(fill, 3)
+    local knob = mk("Frame", {
+        BackgroundColor3 = UI_TEXT, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(math.floor(trackX + trackW * pct - 6 + 0.5), 12),
+        Size = UDim2.fromOffset(12, 12),
+    }, row)
+    corner(knob, 6)
+    local valLbl = addLabel(row, CONTENT_W - 66, 0, 56, 36, fmt(value), UI_ACCENT, 13, UI_FONT_MED, Enum.TextXAlignment.Right)
+    local reg = addRegion("slider", 0, y, CONTENT_W, 36, {
+        id = "slider:" .. key, key = key, min = min, max = max, step = step,
+        trackX = trackX, trackW = trackW, fmt = fmt, label = valLbl, fill = fill, knob = knob,
+    })
+    updateSliderVisual(reg, value)
+    return reg
 end
 
-local function handlePressAt(cx, cy)
-    local px, py = cx - panelPos.X, cy - panelPos.Y
-    -- close button
-    if px >= PANEL_W - 44 and px <= PANEL_W - 16 and py >= 10 and py <= 34 then
-        setMenu(false)
+local function makeButton(x, y, w, h, text, data, opts)
+    opts = opts or {}
+    local frame = mk("Frame", {
+        BackgroundColor3 = opts.bg or UI_BTN,
+        BorderSizePixel = 0,
+        Position = UDim2.fromOffset(x, y),
+        Size = UDim2.fromOffset(w, h),
+    }, content)
+    corner(frame, 6)
+    stroke(frame, opts.border or UI_BORDER, 1)
+    addLabel(frame, 0, 0, w, h, text, opts.color or UI_TEXT, opts.size or 13,
+        opts.font or UI_FONT_MED, Enum.TextXAlignment.Center)
+    local d = data or {}
+    d.id = d.id or ("btn:" .. text)
+    local r = addRegion(d.kind or "button", x, y, w, h, d)
+    r.frame = frame
+    return r
+end
+
+local function syncUiSelection()
+    if #catalogWeapons == 0 then
+        uiWeaponId = nil
         return
     end
-    -- title bar drag
-    if px >= 0 and px <= PANEL_W - 150 and py >= 0 and py <= 44 then
-        dragging = { dx = cx - panelPos.X, dy = cy - panelPos.Y }
-        return
-    end
-    -- sidebar tabs
-    if px >= 0 and px <= SIDEBAR_W and py >= 44 then
-        local ry = py - 44
-        for _, t in ipairs(sidebarTabs) do
-            if ry >= t.y and ry <= t.y + t.h then
-                setTab(t.id)
-                return
+    if not uiWeaponId or not skinsByWeapon[uiWeaponId] then
+        uiWeaponIdx = 1
+        -- open on the first weapon that already has a saved pick
+        for i, w in ipairs(catalogWeapons) do
+            local s = cfg.weaponSkins[w]
+            if type(s) == "string" and isValidSkin(w, s) then
+                uiWeaponIdx = i
+                break
             end
         end
-        return
+    elseif catalogWeapons[uiWeaponIdx] ~= uiWeaponId then
+        for i, w in ipairs(catalogWeapons) do
+            if w == uiWeaponId then uiWeaponIdx = i break end
+        end
     end
-    -- content rows
-    if px >= PANEL_X and py >= PANEL_Y then
-        local rx, ry = px - PANEL_X, py - PANEL_Y
-        if rx > CONTENT_W or ry > CONTENT_H then return end
-        for _, reg in ipairs(regions) do
-            if reg.tab == activeTab
-                and rx >= reg.x and rx <= reg.x + reg.w
-                and ry >= reg.y and ry <= reg.y + reg.h then
-                if reg.kind == "toggle" then
-                    cfg[reg.key] = not cfg[reg.key]
-                    local up = updaters[reg.key]
-                    if up then up() end
-                elseif reg.kind == "select" then
-                    cfg[reg.key] = reg.value
-                    local up = updaters[reg.key]
-                    if up then up() end
-                elseif reg.kind == "cycle" then
-                    local opts = reg.values
-                    local idx = 1
-                    for i, o in ipairs(opts) do
-                        if o == cfg[reg.key] then idx = i break end
-                    end
-                    cfg[reg.key] = opts[(idx % #opts) + 1]
-                    local up = updaters[reg.key]
-                    if up then up() end
-                elseif reg.kind == "slider" then
-                    sliderDrag = reg
-                    applySlider(reg, cx)
-                elseif reg.kind == "channel" then
-                    channelDrag = reg
-                    applyChannel(reg, cx)
-                elseif reg.kind == "colorSelect" then
-                    selectedColorKey = reg.key
-                    rebuildUI()
-                elseif reg.kind == "button" then
-                    reg.fn()
-                end
-                return
+    uiWeaponIdx = math.clamp(uiWeaponIdx or 1, 1, #catalogWeapons)
+    uiWeaponId = catalogWeapons[uiWeaponIdx]
+end
+
+local function findEquippedWeapon()
+    if ViewmodelSvc and type(ViewmodelSvc.subjectWeapon) == "function" then
+        local ok, res = pcall(ViewmodelSvc.subjectWeapon)
+        if ok then
+            if type(res) == "string" and res ~= "" then return res end
+            if type(res) == "table" and type(res.id) == "string" then return res.id end
+        end
+    end
+    return nil
+end
+
+local function skinInfoText()
+    local weapon = uiWeaponId or "—"
+    local chosen = uiWeaponId and cfg.weaponSkins[uiWeaponId]
+    local entry = chosen and getSkinEntry(uiWeaponId, chosen)
+    local applied = 0
+    for _, st in pairs(gearInfo) do
+        if st.applied then applied += 1 end
+    end
+    local eq = findEquippedWeapon() or "—"
+    local line1 = string.format("Weapon %s  •  pick: %s", weapon,
+        entry and (entry.name .. " [" .. entry.rarity .. "]") or "Default")
+    local line2 = string.format("Skin Changer %s  •  equipped: %s  •  gear skinned: %d  •  LP attrs: %d",
+        cfg.enabled and "ON" or "OFF", eq, applied, countKeys(lpInfo))
+    local line3 = string.format("Auto tier (Ground Loot): %s  •  assets pending: %d  •  status: %s",
+        (uiWeaponId and topTierLabel[uiWeaponId]) or "—", pendingAssetCount(), statusMsg)
+    return line1 .. "\n" .. line2 .. "\n" .. line3
+end
+
+local function lootModeLabel()
+    if cfg.lootMode == "Auto" then return "Auto — Legendary/Mythic only" end
+    if cfg.enabled then return "Sync with hand (Auto fallback)" end
+    return "Sync paused (Skin Changer OFF) — Auto fallback"
+end
+
+local function lootInfoText()
+    return string.format(
+        "Overlays active: %d / %d  •  Templates cached: %d  •  Assets streaming: %d\nIn range: %d skinnable  •  Loot pool: %d models\nMode: %s  •  Salt: %d  •  Last error: %s",
+        countKeys(activeLoot), math.floor(cfg.lootMaxActive), countKeys(templates), pendingAssetCount(),
+        lootScanned, lootPoolCount, lootModeLabel(), cfg.lootSalt, lastLootErr or "none")
+end
+
+local function configInfoText()
+    local gear = getGear()
+    return string.format(
+        "Status: %s\nModules: %s  •  Catalog: %d weapons / %d skins\nGear: %s  •  Loot overlays: %d",
+        configStatus, modulesReady and "ready" or "loading", #catalogWeapons, catalogTotalSkins,
+        gear and gear:GetFullName() or "none", countKeys(activeLoot))
+end
+
+-- ─────────────────────────────────────────────────── menu actions + tabs ──
+local cleaned = false
+local renderPage
+
+local function setWeaponSkinInternal(weaponId, skinId, noRender)
+    if type(weaponId) ~= "string" or not skinsByWeapon[weaponId] then return false end
+    if skinId == nil or skinId == "" then
+        if cfg.weaponSkins[weaponId] ~= nil then cfg.weaponSkins[weaponId] = nil end
+    else
+        if type(skinId) ~= "string" or not isValidSkin(weaponId, skinId) then return false end
+        cfg.weaponSkins[weaponId] = skinId
+    end
+    markCfgDirty()
+    lootDirty = true
+    nextLootAt = 0
+    if not noRender and menuOpen then renderPage() end
+    return true
+end
+
+-- Right-hand pane of the picker: row 1 is Default, rows 2..n mirror skinsByWeapon.
+local function skinPickerEntries(weaponId)
+    local entries = { { id = nil, name = "Default", rarity = "", rarityHex = "#ECF1EE", order = -1 } }
+    local list = weaponId and skinsByWeapon[weaponId] or nil
+    if list then
+        for _, e in ipairs(list) do entries[#entries + 1] = e end
+    end
+    return entries
+end
+
+local function skinEntryIndex(weaponId, skinId)
+    if type(skinId) ~= "string" or skinId == "" then return 1 end
+    local list = weaponId and skinsByWeapon[weaponId] or nil
+    if not list then return 1 end
+    for i, e in ipairs(list) do
+        if e.id == skinId then return i + 1 end
+    end
+    return 1
+end
+
+local function focusPickerOnWeapon(weaponId)
+    local idx = skinEntryIndex(weaponId, cfg.weaponSkins[weaponId])
+    uiPickerPageS = math.max(1, math.ceil(idx / PICKER_COLS))
+end
+
+local function openPicker(pane)
+    if #catalogWeapons == 0 then return false end
+    syncUiSelection()
+    pickerOpen = true
+    pickerFocus = pane == "skin" and "skin" or "weapon"
+    uiPickerPageW = math.max(1, math.ceil(uiWeaponIdx / PICKER_COLS))
+    focusPickerOnWeapon(uiWeaponId)
+    if menuOpen then renderPage() end
+    return true
+end
+
+local function closePicker()
+    if not pickerOpen then return end
+    pickerOpen = false
+    if menuOpen then renderPage() end
+end
+
+local function pickRandomSkin()
+    if not uiWeaponId then return end
+    local list = skinsByWeapon[uiWeaponId] or {}
+    if #list == 0 then return end
+    local cur = cfg.weaponSkins[uiWeaponId]
+    local pick = list[math.random(1, #list)]
+    for _ = 1, 10 do
+        if pick.id ~= cur or #list == 1 then break end
+        pick = list[math.random(1, #list)]
+    end
+    setWeaponSkinInternal(uiWeaponId, pick.id, true)
+    if menuOpen then renderPage() end
+end
+
+local function clearWeaponSkin()
+    if not uiWeaponId then return end
+    setWeaponSkinInternal(uiWeaponId, nil, true)
+    if menuOpen then renderPage() end
+end
+
+local function doReloadConfig()
+    local ok = loadConfig()
+    resetAssetState()
+    if ok then
+        configStatus = "reloaded " .. os.date("%H:%M:%S")
+    else
+        configStatus = "reload failed (missing/invalid)"
+    end
+    cfgDirty = false
+    lootDirty = true
+    nextLootAt = 0
+    if not cfg.lootEnabled then pcall(clearLoot, false) end
+    if menuOpen then renderPage() end
+    return ok
+end
+
+local function doResetConfig()
+    applyConfig(nil)
+    resetAssetState()
+    cfgDirty = false
+    local ok = saveConfig()
+    configStatus = "defaults restored" .. (ok and " & saved" or "")
+    lootDirty = true
+    nextLootAt = 0
+    if not cfg.lootEnabled then pcall(clearLoot, false) end
+    if menuOpen then renderPage() end
+end
+
+local function renderSkinTab()
+    addToggle(0, "enabled", "Enable Skin Changer")
+    local list = uiWeaponId and skinsByWeapon[uiWeaponId] or {}
+    local cur = uiWeaponId and cfg.weaponSkins[uiWeaponId] or nil
+    local entry = cur and getSkinEntry(uiWeaponId, cur) or nil
+
+    -- Field 1: weapon. Tapping anywhere on the row opens the picker on the weapon list.
+    local wf = mk("Frame", {
+        BackgroundColor3 = UI_ROW, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(0, 40), Size = UDim2.fromOffset(CONTENT_W, 42),
+    }, content)
+    corner(wf, 6)
+    stroke(wf, UI_BORDER, 1)
+    addLabel(wf, 12, 0, 70, 42, "Weapon", UI_MUTED, 11, UI_FONT_MED)
+    local wfVal = addLabel(wf, 86, 0, CONTENT_W - 86 - 62, 42,
+        uiWeaponId and string.format("%s  •  %d skins", uiWeaponId, #list) or "catalog loading...",
+        UI_TEXT, 14, UI_FONT_MED)
+    wfVal.TextTruncate = Enum.TextTruncate.AtEnd
+    addLabel(wf, CONTENT_W - 58, 0, 46, 42, "OPEN", UI_ACCENT, 11, UI_FONT_BOLD, Enum.TextXAlignment.Right)
+    addRegion("openPicker", 0, 40, CONTENT_W, 42, { id = "openPicker:weapon", pane = "weapon" })
+
+    -- Field 2: skin. Tapping opens the picker on the skin list.
+    local skinColor = UI_MUTED
+    if entry then skinColor = parseHex(entry.rarityHex) or UI_TEXT end
+    local sf = mk("Frame", {
+        BackgroundColor3 = UI_ROW, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(0, 88), Size = UDim2.fromOffset(CONTENT_W, 42),
+    }, content)
+    corner(sf, 6)
+    stroke(sf, UI_BORDER, 1)
+    addLabel(sf, 12, 0, 70, 42, "Skin", UI_MUTED, 11, UI_FONT_MED)
+    local sdot = mk("Frame", {
+        BackgroundColor3 = entry and skinColor or UI_TRACK, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(86, 17), Size = UDim2.fromOffset(8, 8),
+    }, sf)
+    corner(sdot, 4)
+    local sfVal = addLabel(sf, 100, 0, CONTENT_W - 100 - 62, 42,
+        entry and (entry.name .. "  [" .. entry.rarity .. "]") or "Default",
+        entry and UI_TEXT or UI_MUTED, 14, UI_FONT_MED)
+    sfVal.TextTruncate = Enum.TextTruncate.AtEnd
+    addLabel(sf, CONTENT_W - 58, 0, 46, 42, "OPEN", UI_ACCENT, 11, UI_FONT_BOLD, Enum.TextXAlignment.Right)
+    addRegion("openPicker", 0, 88, CONTENT_W, 42, { id = "openPicker:skin", pane = "skin" })
+
+    makeButton(0, 140, 264, 34, "Random Skin", { id = "btn:random", kind = "randomSkin" }, { border = UI_ACCENT })
+    makeButton(272, 140, 264, 34, "Default Skin", { id = "btn:default", kind = "defaultSkin" })
+
+    -- Summary card
+    local card = mk("Frame", {
+        BackgroundColor3 = UI_ROW, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(0, 186), Size = UDim2.fromOffset(CONTENT_W, 156),
+    }, content)
+    corner(card, 8)
+    stroke(card, UI_BORDER, 1)
+    addLabel(card, 16, 10, 300, 18, "CURRENT PICK", UI_MUTED, 11, UI_FONT_BOLD)
+    local bigDot = mk("Frame", {
+        BackgroundColor3 = entry and skinColor or UI_TRACK, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(16, 46), Size = UDim2.fromOffset(12, 12),
+    }, card)
+    corner(bigDot, 6)
+    local hero = addLabel(card, 38, 34, CONTENT_W - 38 - 16, 32,
+        entry and entry.name or "Default",
+        entry and UI_TEXT or UI_MUTED, 20, UI_FONT_BOLD)
+    hero.TextTruncate = Enum.TextTruncate.AtEnd
+    addLabel(card, 16, 72, CONTENT_W - 32, 18,
+        entry and (entry.rarity .. "  •  " .. (uiWeaponId or "—")) or ("No skin selected  •  " .. (uiWeaponId or "—")),
+        entry and skinColor or UI_MUTED, 12, UI_FONT_MED)
+    addLabel(card, 16, 98, CONTENT_W - 32, 18,
+        "Auto tier (Ground Loot): " .. ((uiWeaponId and topTierLabel[uiWeaponId]) or "—"),
+        UI_MUTED, 12, UI_FONT)
+    addLabel(card, 16, 124, CONTENT_W - 32, 18,
+        string.format("Ground loot: %s  •  %d weapons / %d skins", lootModeLabel(), #catalogWeapons, catalogTotalSkins),
+        UI_MUTED, 12, UI_FONT)
+
+    infoLabel = addLabel(content, 0, 352, CONTENT_W, 106, skinInfoText(), UI_MUTED, 12, UI_FONT, Enum.TextXAlignment.Left, true)
+    infoLabel.TextYAlignment = Enum.TextYAlignment.Top
+end
+
+local function renderPicker()
+    addLabel(content, 0, 0, CONTENT_W - 120, 34,
+        string.format("SELECT SKIN  •  %s", uiWeaponId or "—"), UI_TEXT, 14, UI_FONT_BOLD)
+    makeButton(CONTENT_W - 96, 2, 96, 30, "Done", { id = "picker:close", kind = "pickerClose" })
+
+    -- Left pane: weapons
+    local wCount = #catalogWeapons
+    local wPages = math.max(1, math.ceil(wCount / PICKER_COLS))
+    uiPickerPageW = math.clamp(uiPickerPageW or 1, 1, wPages)
+    addLabel(content, 2, 40, PICKER_LEFT_W - 4, 16, string.format("WEAPONS  •  %d", wCount),
+        pickerFocus == "weapon" and UI_ACCENT or UI_MUTED, 11, UI_FONT_BOLD)
+    for slot = 0, PICKER_COLS - 1 do
+        local idx = (uiPickerPageW - 1) * PICKER_COLS + slot + 1
+        local w = catalogWeapons[idx]
+        if w then
+            local y = PICKER_ROWS_Y + slot * PICKER_ROW_STEP
+            local sel = w == uiWeaponId
+            local row = mk("Frame", {
+                BackgroundColor3 = sel and UI_SELECTED or UI_ROW, BorderSizePixel = 0,
+                Position = UDim2.fromOffset(0, y), Size = UDim2.fromOffset(PICKER_LEFT_W, PICKER_ROW_H),
+            }, content)
+            corner(row, 5)
+            stroke(row, sel and UI_ACCENT or UI_BORDER, 1)
+            local savedId = cfg.weaponSkins[w]
+            local savedEntry = savedId and getSkinEntry(w, savedId) or nil
+            local dc = savedEntry and (parseHex(savedEntry.rarityHex) or UI_TEXT) or UI_TRACK
+            local dot = mk("Frame", {
+                BackgroundColor3 = dc, BorderSizePixel = 0,
+                Position = UDim2.fromOffset(10, 11), Size = UDim2.fromOffset(7, 7),
+            }, row)
+            corner(dot, 4)
+            local nl = addLabel(row, 24, 0, 116, PICKER_ROW_H, w,
+                (sel or savedEntry) and UI_TEXT or UI_MUTED, 12, UI_FONT_MED)
+            nl.TextTruncate = Enum.TextTruncate.AtEnd
+            addLabel(row, 140, 0, 52, PICKER_ROW_H, tostring(#(skinsByWeapon[w] or {})),
+                UI_MUTED, 11, UI_FONT, Enum.TextXAlignment.Right)
+            addRegion("pickWeapon", 0, y, PICKER_LEFT_W, PICKER_ROW_H, { id = "picker:weapon:" .. w, weaponId = w })
+        end
+    end
+    makeButton(0, PICKER_PAGER_Y, 34, 28, "<", { id = "picker:wprev", kind = "pickerWPage", dir = -1 })
+    addLabel(content, 36, PICKER_PAGER_Y, PICKER_LEFT_W - 72, 28, string.format("%d / %d", uiPickerPageW, wPages),
+        UI_MUTED, 11, UI_FONT_MED, Enum.TextXAlignment.Center)
+    makeButton(PICKER_LEFT_W - 34, PICKER_PAGER_Y, 34, 28, ">", { id = "picker:wnext", kind = "pickerWPage", dir = 1 })
+
+    -- Right pane: skins for the selected weapon (Default first)
+    local entries = skinPickerEntries(uiWeaponId)
+    local sCount = #entries - 1
+    local sPages = math.max(1, math.ceil(#entries / PICKER_COLS))
+    uiPickerPageS = math.clamp(uiPickerPageS or 1, 1, sPages)
+    addLabel(content, PICKER_RIGHT_X + 2, 40, PICKER_RIGHT_W - 4, 16,
+        string.format("SKINS  •  %s  •  %d", uiWeaponId or "—", sCount),
+        pickerFocus == "skin" and UI_ACCENT or UI_MUTED, 11, UI_FONT_BOLD)
+    local cur = uiWeaponId and cfg.weaponSkins[uiWeaponId] or nil
+    for slot = 0, PICKER_COLS - 1 do
+        local idx = (uiPickerPageS - 1) * PICKER_COLS + slot + 1
+        local e = entries[idx]
+        if e then
+            local y = PICKER_ROWS_Y + slot * PICKER_ROW_STEP
+            local isDefault = e.id == nil
+            local sel = (isDefault and cur == nil) or (not isDefault and cur == e.id)
+            local row = mk("Frame", {
+                BackgroundColor3 = sel and UI_SELECTED or UI_ROW, BorderSizePixel = 0,
+                Position = UDim2.fromOffset(PICKER_RIGHT_X, y), Size = UDim2.fromOffset(PICKER_RIGHT_W, PICKER_ROW_H),
+            }, content)
+            corner(row, 5)
+            stroke(row, sel and UI_ACCENT or UI_BORDER, 1)
+            local rc = isDefault and UI_MUTED or (parseHex(e.rarityHex) or UI_TEXT)
+            local dot = mk("Frame", {
+                BackgroundColor3 = isDefault and UI_TRACK or rc, BorderSizePixel = 0,
+                Position = UDim2.fromOffset(10, 11), Size = UDim2.fromOffset(7, 7),
+            }, row)
+            corner(dot, 4)
+            local nl = addLabel(row, 24, 0, PICKER_RIGHT_W - 24 - 96, PICKER_ROW_H, e.name,
+                isDefault and UI_MUTED or UI_TEXT, 12, UI_FONT_MED)
+            nl.TextTruncate = Enum.TextTruncate.AtEnd
+            addLabel(row, PICKER_RIGHT_W - 92, 0, 82, PICKER_ROW_H, isDefault and "No skin" or e.rarity,
+                isDefault and UI_MUTED or rc, 10, UI_FONT, Enum.TextXAlignment.Right)
+            if isDefault then
+                addRegion("pickDefault", PICKER_RIGHT_X, y, PICKER_RIGHT_W, PICKER_ROW_H,
+                    { id = "picker:default", weaponId = uiWeaponId })
+            else
+                addRegion("pickSkin", PICKER_RIGHT_X, y, PICKER_RIGHT_W, PICKER_ROW_H,
+                    { id = "picker:skin:" .. e.id, weaponId = uiWeaponId, skinId = e.id })
             end
         end
+    end
+    makeButton(PICKER_RIGHT_X, PICKER_PAGER_Y, 34, 28, "<", { id = "picker:sprev", kind = "pickerSPage", dir = -1 })
+    addLabel(content, PICKER_RIGHT_X + 36, PICKER_PAGER_Y, PICKER_RIGHT_W - 72, 28,
+        string.format("%d / %d  •  %d skins", uiPickerPageS, sPages, sCount),
+        UI_MUTED, 11, UI_FONT_MED, Enum.TextXAlignment.Center)
+    makeButton(PICKER_RIGHT_X + PICKER_RIGHT_W - 34, PICKER_PAGER_Y, 34, 28, ">", { id = "picker:snext", kind = "pickerSPage", dir = 1 })
+
+    local hint = addLabel(content, 0, 438, CONTENT_W, 22,
+        "Tap a weapon on the left, then a skin on the right to apply and return.",
+        UI_MUTED, 11, UI_FONT)
+    hint.TextXAlignment = Enum.TextXAlignment.Center
+end
+
+local function renderLootTab()
+    addToggle(0, "lootEnabled", "Skins on Ground Loot")
+    local modeRow = makeRow(40, 36)
+    addLabel(modeRow, 12, 0, 110, 36, "Skin Mode", UI_TEXT, 13, UI_FONT_MED)
+    for i, m in ipairs({ { value = "Sync", label = "Sync Hand" }, { value = "Auto", label = "Auto Top" } }) do
+        local mode = m.value
+        local bx = 132 + (i - 1) * 200
+        local on = cfg.lootMode == mode
+        local f = mk("Frame", {
+            BackgroundColor3 = on and UI_SELECTED or UI_TRACK,
+            BorderSizePixel = 0,
+            Position = UDim2.fromOffset(bx, 4),
+            Size = UDim2.fromOffset(192, 28),
+        }, modeRow)
+        corner(f, 5)
+        stroke(f, on and UI_ACCENT or UI_BORDER, 1)
+        addLabel(f, 0, 0, 192, 28, m.label, on and UI_TEXT or UI_MUTED, 12, UI_FONT_MED, Enum.TextXAlignment.Center)
+        addRegion("selectMode", bx, 40, 192, 36, { id = "mode:" .. mode, value = mode })
+    end
+    addSlider(80, "lootMaxDist", "Max Distance", 10, 300, 5, function(v) return tostring(v) .. " m" end)
+    addSlider(120, "lootMaxActive", "Max Skinned Loot", 1, 48, 1, function(v) return tostring(v) end)
+    makeButton(0, 160, 264, 34, "Reroll Loot", { id = "btn:reroll", kind = "reroll" }, { border = UI_ACCENT })
+    makeButton(272, 160, 264, 34, "Rescan Now", { id = "btn:rescan", kind = "rescan" })
+    lootStatusLabel = addLabel(content, 0, 204, CONTENT_W, 54, lootInfoText(), UI_MUTED, 12, UI_FONT, Enum.TextXAlignment.Left, true)
+    lootStatusLabel.TextYAlignment = Enum.TextYAlignment.Top
+
+    local box = mk("Frame", {
+        BackgroundColor3 = UI_ROW, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(0, 264), Size = UDim2.fromOffset(CONTENT_W, 192),
+    }, content)
+    corner(box, 6)
+    local notes = addLabel(box, 14, 10, CONTENT_W - 28, 172,
+        "Sync Hand (default): every ground weapon wears the same skin as the Skin Changer pick for that weapon, so ground and hand match.\n"
+        .. "Weapons with no Skin Changer pick fall back to Auto: Legendary/Mythic only; melee and pistols (no Legendary/Mythic) use their highest rarity.\n"
+        .. "Auto Top ignores the hand pick and hashes a Legendary/Mythic skin per loot model using LootUid and Salt, so each model keeps its skin until you Reroll.\n"
+        .. "Max Distance is metres (1 m = 0.36 studs). Max Skinned Loot caps active overlays, nearest first. Overlays hide the original loot parts locally and copy the game's skinned WeaponRig build scaled 0.8.\n"
+        .. "Only catalog weapons are skinned. Throwables (Frag, Smoke, Stun, Molotov) are skipped.",
+        UI_MUTED, 12, UI_FONT, Enum.TextXAlignment.Left, true)
+    notes.TextYAlignment = Enum.TextYAlignment.Top
+end
+
+local function renderConfigTab()
+    makeButton(0, 0, 264, 36, "Save Config", { id = "btn:save", kind = "saveConfig" }, { border = UI_ACCENT })
+    makeButton(272, 0, 264, 36, "Reload Config", { id = "btn:reload", kind = "reloadConfig" })
+    makeButton(0, 44, 264, 36, "Reset Defaults", { id = "btn:reset", kind = "resetConfig" })
+    makeButton(272, 44, 264, 36, "Cleanup & Unload", { id = "btn:cleanup", kind = "cleanup" }, { color = UI_DANGER })
+    addLabel(content, 0, 90, CONTENT_W, 22, "Config: " .. CONFIG_FILE .. " (executor workspace)", UI_MUTED, 12, UI_FONT)
+    configStatusLabel = addLabel(content, 0, 116, CONTENT_W, 58, configInfoText(), UI_MUTED, 12, UI_FONT, Enum.TextXAlignment.Left, true)
+    configStatusLabel.TextYAlignment = Enum.TextYAlignment.Top
+    local box = mk("Frame", {
+        BackgroundColor3 = UI_ROW, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(0, 180), Size = UDim2.fromOffset(CONTENT_W, 284),
+    }, content)
+    corner(box, 6)
+    local notes = addLabel(box, 14, 10, CONTENT_W - 28, 264,
+        "Controls\n"
+        .. "RightShift toggles the menu. Cursor key: KobaltSkinChangerMenu. Drag the title bar to move; drag sliders to change values.\n\n"
+        .. "Persistence\n"
+        .. "Config auto-saves ~0.4 s after a change. KobaltSkinChanger_config.json lives in the executor workspace. Save / Reload / Reset control it.\n\n"
+        .. "Cleanup & Unload\n"
+        .. "Restores every touched SkinId and Skin_<weapon> attribute, removes trigger parts, rebuilds gear visuals, restores loot transparency, destroys overlays/templates and the menu.\n\n"
+        .. "Independent of KobaltHub.luau (RightCtrl). API: getgenv().KobaltSkinChanger. Re-queues on teleport.",
+        UI_MUTED, 12, UI_FONT, Enum.TextXAlignment.Left, true)
+    notes.TextYAlignment = Enum.TextYAlignment.Top
+end
+
+renderPage = function()
+    if cleaned then return end
+    for _, ch in ipairs(content:GetChildren()) do
+        ch:Destroy()
+    end
+    regions = {}
+    infoLabel = nil
+    lootStatusLabel = nil
+    configStatusLabel = nil
+    sliderDrag = nil
+    dragging = nil
+    syncUiSelection()
+    if activeTab == "Skin Changer" then
+        if pickerOpen then renderPicker() else renderSkinTab() end
+    elseif activeTab == "Ground Loot" then
+        renderLootTab()
+    else
+        renderConfigTab()
+    end
+    updateSidebar()
+end
+
+local function setTab(id)
+    local ok = false
+    for _, t in ipairs(TABS) do
+        if t.id == id then ok = true break end
+    end
+    if not ok then return false end
+    activeTab = id
+    pickerOpen = false
+    sliderDrag = nil
+    dragging = nil
+    if menuOpen then renderPage() else updateSidebar() end
+    return true
+end
+
+local function cursorPos()
+    return UIS:GetMouseLocation()
+end
+
+local function activateRegion(reg, cx)
+    local kind = reg.kind
+    if kind == "toggle" then
+        cfg[reg.key] = not cfg[reg.key]
+        markCfgDirty()
+        if reg.key == "enabled" or reg.key == "lootEnabled" or reg.key == "lootMode" or reg.key == "lootMaxDist"
+            or reg.key == "lootMaxActive" or reg.key == "lootSalt" then
+            lootDirty = true
+            nextLootAt = 0
+            if reg.key == "lootEnabled" and cfg.lootEnabled == false then
+                pcall(clearLoot, false)
+            end
+        end
+        renderPage()
+    elseif kind == "openPicker" then
+        openPicker(reg.pane)
+    elseif kind == "pickerClose" then
+        closePicker()
+    elseif kind == "pickWeapon" then
+        local w = reg.weaponId
+        for i, cw in ipairs(catalogWeapons) do
+            if cw == w then
+                uiWeaponIdx = i
+                uiWeaponId = w
+                break
+            end
+        end
+        focusPickerOnWeapon(uiWeaponId)
+        pickerOpen = true
+        renderPage()
+    elseif kind == "pickSkin" then
+        setWeaponSkinInternal(reg.weaponId, reg.skinId, true)
+        pickerOpen = false
+        renderPage()
+    elseif kind == "pickDefault" then
+        setWeaponSkinInternal(reg.weaponId, nil, true)
+        pickerOpen = false
+        renderPage()
+    elseif kind == "pickerWPage" then
+        local pages = math.max(1, math.ceil(#catalogWeapons / PICKER_COLS))
+        uiPickerPageW = math.clamp((uiPickerPageW or 1) + reg.dir, 1, pages)
+        renderPage()
+    elseif kind == "pickerSPage" then
+        local entries = skinPickerEntries(uiWeaponId)
+        local pages = math.max(1, math.ceil(#entries / PICKER_COLS))
+        uiPickerPageS = math.clamp((uiPickerPageS or 1) + reg.dir, 1, pages)
+        renderPage()
+    elseif kind == "randomSkin" then
+        pickRandomSkin()
+    elseif kind == "defaultSkin" then
+        clearWeaponSkin()
+    elseif kind == "selectMode" then
+        cfg.lootMode = reg.value
+        markCfgDirty()
+        lootDirty = true
+        nextLootAt = 0
+        renderPage()
+    elseif kind == "slider" then
+        sliderDrag = reg
+        applySlider(reg, cx or cursorPos().X)
+    elseif kind == "saveConfig" then
+        saveConfig()
+        if menuOpen then renderPage() end
+    elseif kind == "reloadConfig" then
+        doReloadConfig()
+    elseif kind == "resetConfig" then
+        doResetConfig()
+    elseif kind == "cleanup" then
+        if cleanup then cleanup() end
+    elseif kind == "reroll" then
+        cfg.lootSalt = (tonumber(cfg.lootSalt) or 0) + 1
+        markCfgDirty()
+        lootDirty = true
+        nextLootAt = 0
+        local ok, err = pcall(scanLoot, os.clock())
+        if not ok then lastLootErr = tostring(err) end
+        if menuOpen then renderPage() end
+    elseif kind == "rescan" then
+        lootDirty = true
+        nextLootAt = 0
+        local ok, err = pcall(scanLoot, os.clock())
+        if not ok then lastLootErr = tostring(err) end
+        if menuOpen then renderPage() end
+    elseif kind == "button" and reg.fn then
+        reg.fn()
     end
 end
 
 local function setGameCursor(open)
-    if hasNativeCursor then
-        local ok = pcall(cameraSvc.setCursorUnlocked, MENU_CURSOR_KEY, open == true)
+    if hasNativeCursor and CameraSvc then
+        local ok = pcall(CameraSvc.setCursorUnlocked, MENU_CURSOR_KEY, open == true)
         if ok then return true end
     end
     return false
 end
--- clear a stale unlock key left by a crashed prior VM in the same DataModel
-setGameCursor(false)
 
-setMenu = function(open)
+local function setMenu(open)
+    if cleaned then return end
+    refreshCursorCapability()
     menuOpen = open == true
+    if not menuOpen then pickerOpen = false end
     root.Enabled = menuOpen
     local native = setGameCursor(menuOpen)
     if menuOpen then
-        sliderDrag = nil
-        channelDrag = nil
         dragging = nil
-        releaseTrigger()
-        activeTab = activeTab or "Visuals"
-        setTab(activeTab)
+        sliderDrag = nil
+        renderPage()
         local cur = cursorPos()
         cursorFrame.Position = UDim2.fromOffset(cur.X - 5, cur.Y - 5)
         cursorFrame.Visible = true
@@ -2835,12 +1984,9 @@ setMenu = function(open)
             end)
         end
     else
-        sliderDrag = nil
-        channelDrag = nil
         dragging = nil
-        if themeDirty then applyTheme() end
+        sliderDrag = nil
         cursorFrame.Visible = false
-        aimToggled = false
         if not native then
             pcall(function()
                 UIS.MouseBehavior = Enum.MouseBehavior.LockCenter
@@ -2850,32 +1996,60 @@ setMenu = function(open)
     end
 end
 
-rebuildUI()
+local function handlePressAt(cx, cy)
+    if cleaned then return end
+    local px, py = cx - panelPos.X, cy - panelPos.Y
+    if px < 0 or py < 0 or px > PANEL_W or py > PANEL_H then return end
+    if px >= PANEL_W - 44 and px <= PANEL_W - 16 and py >= 8 and py <= 32 then
+        setMenu(false)
+        return
+    end
+    if py <= TITLE_H and px <= PANEL_W - 150 then
+        dragging = { dx = cx - panelPos.X, dy = cy - panelPos.Y }
+        return
+    end
+    if px <= SIDEBAR_W and py >= TITLE_H then
+        local ry = py - TITLE_H
+        for _, t in ipairs(sidebarTabs) do
+            if ry >= t.y and ry <= t.y + t.h then
+                setTab(t.id)
+                return
+            end
+        end
+        return
+    end
+    if px >= PANEL_X and py >= PANEL_Y then
+        local rx, ry = px - PANEL_X, py - PANEL_Y
+        if rx < 0 or ry < 0 or rx > CONTENT_W or ry > CONTENT_H then return end
+        for _, reg in ipairs(regions) do
+            if rx >= reg.x and rx <= reg.x + reg.w and ry >= reg.y and ry <= reg.y + reg.h then
+                activateRegion(reg, cx)
+                return
+            end
+        end
+    end
+end
 
+local lastToggleAt = 0
+bind(UIS.InputBegan, function(input)
+    local ut = input.UserInputType
+    if ut == Enum.UserInputType.Keyboard and input.KeyCode == Enum.KeyCode.RightShift then
+        local now = os.clock()
+        if now - lastToggleAt < 0.12 then return end
+        lastToggleAt = now
+        setMenu(not menuOpen)
+        return
+    end
+    if menuOpen and ut == Enum.UserInputType.MouseButton1 then
+        local cur = cursorPos()
+        handlePressAt(cur.X, cur.Y)
+    end
+end)
 
--- ───────────────────────────────────────────────────────────────── main loop ──
 local CAMERA_PRIORITY = Enum.RenderPriority.Camera.Value + 1
-local scanAcc = 0
-local warnedErr = false
-local VIS_INTERVAL = 0.15 -- per-enemy visibility ray refresh cadence
-local VIS_BUDGET = 8      -- max visibility raycasts per frame
-local lastCamCF, lastCamFov, lastVpX, lastVpY = nil, nil, nil, nil
-local stepMs, stepPeak, stepCount = 0, 0, 0
-
-local function step(dt)
-    local t0 = os.clock()
-    local now = t0
-    local cam = workspace.CurrentCamera
-    if not cam then return end
-    Camera = cam
-    local vp = cam.ViewportSize
-    if vp.X <= 0 or vp.Y <= 0 then return end
-    local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
-    local camCF = cam.CFrame
-    local camFov = cam.FieldOfView
-
+local function onRender()
+    if cleaned then return end
     if menuOpen then
-        -- with the native unlock key the game's own applyMouse frees the cursor every frame
         if not hasNativeCursor then
             if UIS.MouseBehavior ~= Enum.MouseBehavior.Default then
                 UIS.MouseBehavior = Enum.MouseBehavior.Default
@@ -2884,247 +2058,433 @@ local function step(dt)
                 UIS.MouseIconEnabled = true
             end
         end
-        local cur = UIS:GetMouseLocation()
+        local cur = cursorPos()
         cursorFrame.Position = UDim2.fromOffset(cur.X - 5, cur.Y - 5)
         cursorFrame.Visible = true
         if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
             if dragging then
+                local cam = workspace.CurrentCamera
+                local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+                if vp.X < 100 or vp.Y < 100 then vp = Vector2.new(1280, 720) end
                 local px = math.clamp(cur.X - dragging.dx, -PANEL_W + 140, math.max(vp.X - 140, 0))
                 local py = math.clamp(cur.Y - dragging.dy, 0, math.max(vp.Y - 44, 0))
                 panelPos = Vector2.new(px, py)
                 panel.Position = UDim2.fromOffset(px, py)
             elseif sliderDrag then
                 applySlider(sliderDrag, cur.X)
-            elseif channelDrag then
-                applyChannel(channelDrag, cur.X)
             end
         else
             dragging = nil
             sliderDrag = nil
-            channelDrag = nil
-            if themeDirty then applyTheme() end
         end
     elseif cursorFrame.Visible then
         cursorFrame.Visible = false
     end
+end
+RunService:BindToRenderStep(RENDER_NAME, CAMERA_PRIORITY, onRender)
+setGameCursor(false)
 
-    scanAcc += dt
-    if scanAcc >= 0.4 then
-        scanAcc = 0
-        refreshLocal()
-        refreshRayExclude()
-        scanEnemies(now)
-        scanItems(now)
-        scanVehicles(now)
+-- ───────────────────────────────────────────────────── pump + teardown ──
+local lastPumpErr = nil
+local lastModuleAttempt = 0
+
+local function updateLiveLabels()
+    if not menuOpen then return end
+    if activeTab == "Skin Changer" and infoLabel and infoLabel.Parent then
+        infoLabel.Text = skinInfoText()
+    elseif activeTab == "Ground Loot" and lootStatusLabel and lootStatusLabel.Parent then
+        lootStatusLabel.Text = lootInfoText()
+    elseif activeTab == "Config" and configStatusLabel and configStatusLabel.Parent then
+        configStatusLabel.Text = configInfoText()
     end
+end
 
-    local camPos = camCF.Position
-    -- camera change flag gates the per-part / per-vehicle projection caches
-    local camMoved = lastCamCF ~= camCF or lastCamFov ~= camFov or lastVpX ~= vp.X or lastVpY ~= vp.Y
-    if camMoved then
-        lastCamCF, lastCamFov, lastVpX, lastVpY = camCF, camFov, vp.X, vp.Y
-    end
-
-    -- visibility raycasts: staggered cadence + per-frame budget, in-range alive enemies only
-    if (cfg.espEnabled == true or cfg.chamEnabled == true) and cfg.espVisCheck == true then
-        local budget = VIS_BUDGET
-        for _, e in pairs(enemies) do
-            if budget <= 0 then break end
-            local hum = e.hum
-            if hum ~= nil and hum.Health > 0 and not e.elim and e.torso ~= nil and e.torso.Parent ~= nil
-                and now - e.visAt >= VIS_INTERVAL then
-                local distM = (e.torso.Position - camPos).Magnitude * METERS_PER_STUD
-                if distM <= cfg.espMaxDist then
-                    budget -= 1
-                    e.vis = not rayBlocked(camPos, e.torso.Position, e.model)
-                    e.visAt = now
-                end
+local function pumpOnce()
+    local now = os.clock()
+    if (not modulesReady or not catalogReady) and now - lastModuleAttempt >= 0.5 then
+        lastModuleAttempt = now
+        local okM, ready, changed = pcall(ensureModules)
+        if okM then
+            refreshCursorCapability()
+            if ready and not catalogReady then
+                local built = buildCatalog()
+                if built and menuOpen then renderPage() end
+            elseif changed and menuOpen then
+                renderPage()
             end
         end
     end
-
-    for _, e in pairs(enemies) do
-        renderEnemy(e, cam, now, vp, center, camPos, camMoved)
-    end
-    renderItems(cam, vp, camPos)
-    renderVehicles(cam, vp, camPos, camMoved)
-
-    updateAim(cam, center, dt, vp)
-    local el = (os.clock() - t0) * 1000
-    stepMs = stepMs + (el - stepMs) * 0.05
-    if el > stepPeak then stepPeak = el end
-    stepCount += 1
-end
-
-local function onRender(dt)
-    local ok, err = pcall(step, dt)
-    if not ok and not warnedErr then
-        warnedErr = true
-        warn("[KobaltHub] render error: " .. tostring(err))
-    end
-end
-
-refreshLocal()
-refreshRayExclude()
-scanEnemies(os.clock())
-scanItems(os.clock())
-scanVehicles(os.clock())
-
-RunService:BindToRenderStep("KobaltHub_Render", CAMERA_PRIORITY, onRender)
-
-bind(UIS.InputBegan, function(input, gameProcessed)
-    local ut = input.UserInputType
-    if ut == Enum.UserInputType.Keyboard and input.KeyCode == Enum.KeyCode.RightControl then
-        setMenu(not menuOpen)
-        return
-    end
-    if menuOpen then
-        if ut == Enum.UserInputType.MouseButton1 then
-            local cur = cursorPos()
-            handlePressAt(cur.X, cur.Y)
+    if catalogReady then
+        local okA, errA = pcall(flushAssetAsks, now)
+        if not okA then statusMsg = "asset queue error: " .. tostring(errA) end
+        local okS, errS = pcall(processSkinChanger, now)
+        if not okS then lastPumpErr = "skin: " .. tostring(errS) end
+        nudgeViewmodel(now)
+        if cfg.lootEnabled then
+            if lootDirty or now >= nextLootAt then
+                lootDirty = false
+                nextLootAt = now + 0.35
+                local okL, errL = pcall(scanLoot, now)
+                if not okL then
+                    lastLootErr = tostring(errL)
+                    lastPumpErr = "loot: " .. tostring(errL)
+                end
+            end
+        else
+            if next(activeLoot) ~= nil then pcall(clearLoot, false) end
+            lootScanned = 0
+            lootDirty = false
+            nextLootAt = now + 0.35
         end
-        return
     end
-    if ut == Enum.UserInputType.MouseButton2 and cfg.aimKeyMode == "Toggle RMB" then
-        aimToggled = not aimToggled
+    if cfgDirty and now - cfgDirtyAt >= 0.4 then
+        saveConfig()
     end
-end)
+    updateLiveLabels()
+end
 
--- ────────────────────────────────────────────────────────────────── teardown ──
-local cleanup
 local api
-local cleaned = false
-
 cleanup = function()
     if cleaned then return end
     cleaned = true
-    pcall(releaseTrigger)
-    pcall(RunService.UnbindFromRenderStep, RunService, "KobaltHub_Render")
+    pcall(RunService.UnbindFromRenderStep, RunService, RENDER_NAME)
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end
     table.clear(conns)
-    for _, e in pairs(enemies) do
-        if e.draw then destroyEnemyKit(e.draw) end
+    pcall(clearLoot, true)
+
+    local gear = getGear()
+    local list = {}
+    for item, st in pairs(gearInfo) do list[#list + 1] = { item = item, st = st } end
+    table.clear(gearInfo)
+    for _, e in ipairs(list) do
+        local canRebuild = false
+        if gear then pcall(function() canRebuild = e.item.Parent == gear end) end
+        pcall(restoreGearItem, e.item, e.st, canRebuild)
     end
-    table.clear(enemies)
-    for _, kit in ipairs(kitPool) do destroyEnemyKit(kit) end
-    table.clear(kitPool)
-    for _, it in pairs(items) do
-        killDraw(it.label)
+
+    local vmTouched = false
+    local lpKeys = {}
+    for weapon in pairs(lpInfo) do lpKeys[#lpKeys + 1] = weapon end
+    for _, weapon in ipairs(lpKeys) do
+        local info = lpInfo[weapon]
+        lpInfo[weapon] = nil
+        if info then
+            local orig = nil
+            if info.had then orig = info.val end
+            pcall(function() LP:SetAttribute("Skin_" .. weapon, orig) end)
+            vmTouched = true
+        end
     end
-    table.clear(items)
-    table.clear(itemArr)
-    for _, v in pairs(vehicles) do
-        destroyVehKit(v.draw)
+    if vmTouched and ViewmodelSvc and type(ViewmodelSvc.onEquip) == "function" then
+        pcall(ViewmodelSvc.onEquip, nil, nil, nil)
     end
-    table.clear(vehicles)
-    aimPicks = {}
-    killDraw(fovCircle)
-    killDraw(aimLine)
-    killDraw(aimPointCircle)
-    killDraw(aimPointDot)
-    fovCircle, aimLine, aimPointCircle, aimPointDot = nil, nil, nil, nil
-    for obj in pairs(allDraw) do
-        pcall(function() obj:Remove() end)
-    end
-    table.clear(allDraw)
+
     pcall(function() root:Destroy() end)
     local wasOpen = menuOpen
-    if menuOpen then
-        menuOpen = false
+    menuOpen = false
+    if hasNativeCursor and CameraSvc then
+        pcall(CameraSvc.setCursorUnlocked, MENU_CURSOR_KEY, false)
     end
-    setGameCursor(false)
     if wasOpen then
         pcall(function() UIS.MouseBehavior = Enum.MouseBehavior.Default end)
         pcall(function() UIS.MouseIconEnabled = true end)
     end
     local env = getgenv()
-    if rawget(env, "KobaltHub") == api then env.KobaltHub = nil end
-    if rawget(env, "__KobaltHubCleanup") == cleanup then env.__KobaltHubCleanup = nil end
+    if rawget(env, "KobaltSkinChanger") == api then env.KobaltSkinChanger = nil end
+    if rawget(env, "__KobaltSkinChangerCleanup") == cleanup then env.__KobaltSkinChangerCleanup = nil end
 end
 
--- ─────────────────────────────────────────────────────────────────────── API ──
-local function count(t)
-    local n = 0
-    for _ in pairs(t) do n += 1 end
-    return n
+local function simplifiedRegions()
+    local out = {}
+    local baseX, baseY = panelPos.X + PANEL_X, panelPos.Y + PANEL_Y
+    for _, r in ipairs(regions) do
+        local e = {
+            id = r.id, kind = r.kind, key = r.key,
+            x = baseX + r.x, y = baseY + r.y, w = r.w, h = r.h,
+        }
+        if r.kind == "slider" then
+            e.trackX = baseX + r.trackX
+            e.trackW = r.trackW
+            e.min, e.max, e.step = r.min, r.max, r.step
+        end
+        out[#out + 1] = e
+    end
+    return out
+end
+
+local function copyTable(t)
+    local out = {}
+    for k, v in pairs(t) do out[k] = v end
+    return out
+end
+
+local function gearListSnapshot()
+    local out = {}
+    for item, st in pairs(gearInfo) do
+        local attr = nil
+        pcall(function() attr = item:GetAttribute("SkinId") end)
+        out[#out + 1] = {
+            item = tostring(item.Name),
+            weapon = st.weapon,
+            attr = attr,
+            orig = st.origHad and st.origVal or nil,
+            applied = st.applied,
+            target = st.target,
+            phase = st.phase,
+            trigger = st.trigger ~= nil and st.trigger.Parent == item,
+        }
+    end
+    return out
+end
+
+local function lpAttrSnapshot()
+    local out = {}
+    for weapon, info in pairs(lpInfo) do
+        out[weapon] = {
+            current = LP:GetAttribute("Skin_" .. weapon),
+            orig = info.had and info.val or nil,
+            had = info.had,
+        }
+    end
+    return out
+end
+
+local function lootListSnapshot()
+    local out = {}
+    for m, st in pairs(activeLoot) do
+        local hidden = 0
+        for _ in pairs(st.hidden) do hidden += 1 end
+        out[#out + 1] = {
+            loot = tostring(m.Name),
+            weaponId = st.weaponId,
+            skin = st.skin,
+            overlay = st.overlay and st.overlay.Name or nil,
+            hidden = hidden,
+            overlayParts = st.overlay and #st.overlay:GetDescendants() or 0,
+        }
+    end
+    table.sort(out, function(a, b) return a.loot < b.loot end)
+    return out
+end
+
+local function setSliderValue(key, value)
+    local defs = {
+        lootMaxDist = { 10, 300, 5 },
+        lootMaxActive = { 1, 48, 1 },
+    }
+    local d = defs[key]
+    local v = tonumber(value)
+    if not d or not v then return false end
+    v = math.clamp(math.floor(v / d[3] + 0.5) * d[3], d[1], d[2])
+    if cfg[key] ~= v then
+        cfg[key] = v
+        markCfgDirty()
+    end
+    lootDirty = true
+    nextLootAt = 0
+    if menuOpen then renderPage() end
+    return true
 end
 
 api = {
+    version = "1.0",
     cfg = cfg,
     setMenu = function(open, tab)
-        if tab then
-            activeTab = tab
-            rebuildUI()
-        end
+        if tab then setTab(tab) end
         setMenu(open)
     end,
     toggleMenu = function() setMenu(not menuOpen) end,
-    setTab = function(tab) setTab(tab) end,
-    clickAt = function(x, y) handlePressAt(x, y) end,
+    isMenuOpen = function() return menuOpen end,
+    setTab = setTab,
+    getActiveTab = function() return activeTab end,
     getPanelPos = function() return panelPos end,
     setPanelPos = function(x, y)
-        panelPos = Vector2.new(x, y)
-        panel.Position = UDim2.fromOffset(x, y)
+        panelPos = Vector2.new(tonumber(x) or panelPos.X, tonumber(y) or panelPos.Y)
+        if panel and panel.Parent then panel.Position = UDim2.fromOffset(panelPos.X, panelPos.Y) end
     end,
     layout = function()
         return {
             panelW = PANEL_W, panelH = PANEL_H, panelX = PANEL_X, panelY = PANEL_Y,
-            rowH = ROW_H, rowStep = ROW_STEP, contentW = CONTENT_W,
-            regions = regions, sidebarTabs = sidebarTabs, activeTab = activeTab,
+            contentW = CONTENT_W, contentH = CONTENT_H,
+            panelPos = panelPos, activeTab = activeTab, regions = simplifiedRegions(),
+            sidebarTabs = sidebarTabs,
         }
     end,
-    getActiveTab = function() return activeTab end,
-    saveConfig = saveConfig,
-    loadConfig = function()
-        local ok = loadConfig()
-        applyTheme()
+    clickAt = function(x, y) handlePressAt(x, y) end,
+    click = function(id)
+        for _, r in ipairs(simplifiedRegions()) do
+            if r.id == id then
+                handlePressAt(r.x + r.w * 0.5, r.y + r.h * 0.5)
+                return true
+            end
+        end
+        return false
+    end,
+    clickSliderAt = function(id, pct)
+        for _, r in ipairs(regions) do
+            if r.id == id and r.kind == "slider" then
+                local tx = panelPos.X + PANEL_X + r.trackX
+                local ty = panelPos.Y + PANEL_Y + r.y + r.h * 0.5
+                handlePressAt(tx + math.clamp(pct or 0, 0, 1) * r.trackW, ty)
+                return true
+            end
+        end
+        return false
+    end,
+    setSlider = setSliderValue,
+    weapons = function()
+        local out = {}
+        for _, w in ipairs(catalogWeapons) do
+            out[#out + 1] = {
+                id = w,
+                skins = #(skinsByWeapon[w] or {}),
+                chosen = cfg.weaponSkins[w],
+            }
+        end
+        return out
+    end,
+    skins = function(weaponId)
+        local list = skinsByWeapon[weaponId]
+        if not list then return {} end
+        local out = {}
+        for i, e in ipairs(list) do
+            out[i] = { id = e.id, name = e.name, rarity = e.rarity, order = e.order }
+        end
+        return out
+    end,
+    selectWeapon = function(weaponId)
+        for i, w in ipairs(catalogWeapons) do
+            if w == weaponId then
+                uiWeaponIdx = i
+                uiWeaponId = w
+                uiPickerPageW = math.max(1, math.ceil(i / PICKER_COLS))
+                focusPickerOnWeapon(w)
+                if menuOpen then renderPage() end
+                return true
+            end
+        end
+        return false
+    end,
+    isPickerOpen = function() return pickerOpen end,
+    openPicker = function(pane) return openPicker(pane) end,
+    closePicker = function() closePicker() end,
+    pickerEntries = function()
+        if not uiWeaponId then return {} end
+        local out = {}
+        for i, e in ipairs(skinPickerEntries(uiWeaponId)) do
+            out[i] = { id = e.id, name = e.name, rarity = e.rarity }
+        end
+        return out
+    end,
+    topSkins = function(weaponId)
+        local list = topSkinsByWeapon[weaponId]
+        if not list then return {} end
+        local out = {}
+        for i, e in ipairs(list) do out[i] = { id = e.id, name = e.name, rarity = e.rarity } end
+        return out
+    end,
+    topTierLabel = function(weaponId) return topTierLabel[weaponId] end,
+    getWeaponSkin = function(weaponId) return cfg.weaponSkins[weaponId] end,
+    setWeaponSkin = function(weaponId, skinId)
+        local ok = setWeaponSkinInternal(weaponId, skinId, true)
+        if ok and menuOpen then renderPage() end
         return ok
     end,
-    resetConfig = function()
-        applyConfig(nil)
-        applyTheme()
-    end,
-    isMenuOpen = function() return menuOpen end,
+    saveConfig = function() return saveConfig() end,
+    loadConfig = doReloadConfig,
+    reloadConfig = doReloadConfig,
+    resetConfig = doResetConfig,
+    gearList = gearListSnapshot,
+    lpAttrs = lpAttrSnapshot,
+    lootList = lootListSnapshot,
+    cleanup = cleanup,
     state = function()
+        local gear = getGear()
+        local gearName = nil
+        if gear then pcall(function() gearName = gear:GetFullName() end) end
+        local hasSubject = false
+        local subject = nil
+        if ViewmodelSvc and type(ViewmodelSvc.getSubject) == "function" then
+            local ok, s = pcall(ViewmodelSvc.getSubject)
+            if ok then
+                hasSubject = s ~= nil
+                if s ~= nil then pcall(function() subject = s:GetFullName() end) end
+            end
+        end
+        local appliedGear, triggers = 0, 0
+        for item, st in pairs(gearInfo) do
+            if st.applied then appliedGear += 1 end
+            local okT, hasT = pcall(function() return st.trigger ~= nil and st.trigger.Parent == item end)
+            if okT and hasT then triggers += 1 end
+        end
+        local lpApplied = 0
+        for _ in pairs(lpInfo) do lpApplied += 1 end
         return {
+            cleaned = cleaned,
             menuOpen = menuOpen,
             activeTab = activeTab,
-            enemies = count(enemies),
-            items = count(items),
-            vehicles = count(vehicles),
-            drawingObjects = count(allDraw),
-            hasTarget = currentTarget ~= nil,
-            aimActive = currentTargetActive,
-            targetName = currentTarget and (currentTarget.e.disp or currentTarget.e.model.Name) or nil,
-            targetPart = currentTarget and currentTarget.partName or nil,
-            targetScreen = currentTarget and Vector2.new(currentTarget.screenX, currentTarget.screenY) or nil,
-            stepMs = stepMs,
-            stepPeak = stepPeak,
-            stepCount = stepCount,
-            targetDistM = currentTarget and currentTarget.distM or nil,
-            aimPart = cfg.aimPart,
-            aimPriority = cfg.aimPriority,
-            aimSticky = cfg.aimSticky,
-            triggerEnabled = cfg.triggerEnabled,
-            triggerHeld = triggerHeld,
-            triggerCount = triggerCount,
-            triggerRadius = cfg.triggerRadius,
-            triggerDelay = cfg.triggerDelay,
-            aimToggled = aimToggled,
+            panelPos = panelPos,
             mouseBehavior = tostring(UIS.MouseBehavior),
             mouseIcon = UIS.MouseIconEnabled,
-            panelPos = panelPos,
             nativeCursor = hasNativeCursor,
-            gameSens = aimSens,
-            gameInvertY = aimInvertY,
-            degPerPx = degPerMousePx(Camera, Camera.ViewportSize),
-            teleportQueued = teleportQueued,
+            modules = {
+                weaponRig = WeaponRig ~= nil, viewmodel = ViewmodelSvc ~= nil,
+                cosmetics = CosmeticConfig ~= nil, assets = AssetLookup ~= nil,
+                camera = CameraSvc ~= nil, ready = modulesReady,
+            },
+            catalogReady = catalogReady,
+            catalogWeapons = #catalogWeapons,
+            catalogSkins = catalogTotalSkins,
+            uiWeaponId = uiWeaponId,
+            pickerOpen = pickerOpen,
+            pickerFocus = pickerFocus,
+            pickerPageW = uiPickerPageW,
+            pickerPageS = uiPickerPageS,
+            enabled = cfg.enabled,
+            weaponSkins = copyTable(cfg.weaponSkins),
+            lootEnabled = cfg.lootEnabled,
+            lootMode = cfg.lootMode,
+            lootMaxDist = cfg.lootMaxDist,
+            lootMaxActive = cfg.lootMaxActive,
+            lootSalt = cfg.lootSalt,
+            character = LP.Character and LP.Character.Name or nil,
+            gear = gearName,
+            equipped = findEquippedWeapon(),
+            hasSubject = hasSubject,
+            subject = subject,
+            gearTracked = countKeys(gearInfo),
+            gearApplied = appliedGear,
+            gearTriggers = triggers,
+            lpApplied = lpApplied,
+            assetRequests = countKeys(assetReq),
+            assetPending = pendingAssetCount(),
+            assetQueue = countKeys(assetAskQueue),
+            lootActive = countKeys(activeLoot),
+            lootTemplates = countKeys(templates),
+            lootScanned = lootScanned,
+            lootPoolCount = lootPoolCount,
+            lootDirty = lootDirty,
+            vmNudges = nudgeCount,
+            statusMsg = statusMsg,
+            lastLootErr = lastLootErr,
+            lastPumpErr = lastPumpErr,
+            configStatus = configStatus,
+            configDirty = cfgDirty,
+            configFile = CONFIG_FILE,
         }
     end,
-    cleanup = cleanup,
 }
 
-getgenv().KobaltHub = api
-getgenv().__KobaltHubCleanup = cleanup
+getgenv().__KobaltSkinChangerCleanup = cleanup
+getgenv().KobaltSkinChanger = api
+
+task.spawn(function()
+    while not cleaned do
+        local ok, err = pcall(pumpOnce)
+        if not ok then lastPumpErr = tostring(err) end
+        task.wait(0.18)
+    end
+end)
+
